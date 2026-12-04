@@ -476,7 +476,7 @@ const Storage = {
       autoSave: source.autoSave !== false,
       showTimestamps: source.showTimestamps !== false,
       // Provider selection travels with backups; API keys never do.
-      llmProvider: ['codex', 'deepseek', 'gemini'].includes(source.llmProvider)
+      llmProvider: ['codex', 'deepseek', 'gemini', 'anthropic'].includes(source.llmProvider)
         ? source.llmProvider
         : this.DEFAULT_SETTINGS.llmProvider,
       llmModels: source.llmModels && typeof source.llmModels === 'object' && !Array.isArray(source.llmModels)

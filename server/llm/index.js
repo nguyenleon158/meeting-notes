@@ -15,13 +15,15 @@ const { estimateTokens, inputBudget, chunkTranscript } = require('./transcript-b
 const { createCodexAdapter } = require('./providers/codex');
 const { createDeepSeekAdapter } = require('./providers/deepseek');
 const { createGeminiAdapter } = require('./providers/gemini');
+const { createAnthropicAdapter } = require('./providers/anthropic');
 
 const DEFAULT_PROVIDER = 'codex';
 
 // Keychain account + dev env var per API provider.
 const SECRET_CONFIG = {
   deepseek: { account: 'deepseek-api-key', envKey: 'DEEPSEEK_API_KEY' },
-  gemini: { account: 'gemini-api-key', envKey: 'GEMINI_API_KEY' }
+  gemini: { account: 'gemini-api-key', envKey: 'GEMINI_API_KEY' },
+  anthropic: { account: 'anthropic-api-key', envKey: 'ANTHROPIC_API_KEY' }
 };
 
 // Long-transcript chunking guard rails.
@@ -58,9 +60,10 @@ function createLlmService(deps) {
   const adapters = {
     codex: createCodexAdapter({ runProcess, resolveCodexBinary, summarySchemaFile, titleSchemaFile, timeoutMs: codexTimeoutMs }),
     deepseek: createDeepSeekAdapter({ getKey: makeGetKey('deepseek'), timeoutMs: apiTimeoutMs }),
-    gemini: createGeminiAdapter({ getKey: makeGetKey('gemini'), timeoutMs: apiTimeoutMs })
+    gemini: createGeminiAdapter({ getKey: makeGetKey('gemini'), timeoutMs: apiTimeoutMs }),
+    anthropic: createAnthropicAdapter({ getKey: makeGetKey('anthropic'), timeoutMs: apiTimeoutMs })
   };
-  const ORDER = ['codex', 'deepseek', 'gemini'];
+  const ORDER = ['codex', 'deepseek', 'gemini', 'anthropic'];
 
   // One serial queue per provider (concurrency 1) so we never run parallel
   // Codex processes or hammer an API provider from concurrent requests.

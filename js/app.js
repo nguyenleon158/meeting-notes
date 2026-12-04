@@ -1708,7 +1708,7 @@ const App = {
     `;
   },
 
-  _LLM_PROVIDER_NAMES: { codex: 'Codex', deepseek: 'DeepSeek', gemini: 'Google Gemini' },
+  _LLM_PROVIDER_NAMES: { codex: 'Codex', deepseek: 'DeepSeek', gemini: 'Google Gemini', anthropic: 'Anthropic Claude' },
 
   _llmProviderName(id) {
     return this._LLM_PROVIDER_NAMES[id] || id || 'the selected provider';
