@@ -23,6 +23,9 @@ const App = {
   _themeMedia: null,
   _pendingAutoStartMeetingId: null,
   SONIOX_REALTIME_USD_PER_HOUR: 0.12,
+  // Azure Speech list prices (S0): real-time recognition, and speech translation.
+  AZURE_LIVE_USD_PER_HOUR: 1.0,
+  AZURE_LIVE_TRANSLATION_USD_PER_HOUR: 2.5,
   SONIOX_ASYNC_USD_PER_HOUR: 0.10,
   SONIOX_ASYNC_TRANSLATION_USD_PER_HOUR: 0.16,
 
@@ -343,6 +346,7 @@ const App = {
   },
 
   _cleanupRecordingCallbacks() {
+    SleepWatch.stop();
     this._cancelTranscriptSave();
     Recorder.onTick = null;
     Recorder.onWaveform = null;
@@ -393,12 +397,20 @@ const App = {
     this._transcriptSavePending = false;
   },
 
-  async _saveActiveRecording(meetingId) {
+  /**
+   * Stop and save the active recording. `endedAt` (ms) ends the meeting at an
+   * earlier moment — used when the computer slept — so the time asleep is not
+   * counted and segments a live reconnect added after waking are left out.
+   */
+  async _saveActiveRecording(meetingId, { endedAt = null } = {}) {
     if (this._recordingSaveInProgress) return false;
     this._recordingSaveInProgress = true;
 
     try {
-      const duration = Recorder.getElapsedSeconds();
+      const duration = endedAt ? Recorder.getElapsedSeconds(endedAt) : Recorder.getElapsedSeconds();
+      // A segment finalized in the last heartbeat before sleep may start a
+      // moment after `endedAt`; anything after waking is minutes later.
+      const beforeEnd = segment => !endedAt || (Number(segment.time) || 0) <= duration + 5;
       // Audio is streamed to disk during recording; stop() finalizes the file
       // and returns { ok, size } instead of an in-memory blob.
       const audioResult = await Recorder.stop();
@@ -414,16 +426,16 @@ const App = {
         }
       }
 
-      meeting.transcript = [...this._transcriptSegments];
-      meeting.translations = [...this._translationSegments];
+      meeting.transcript = this._transcriptSegments.filter(beforeEnd);
+      meeting.translations = this._translationSegments.filter(beforeEnd);
       meeting.duration = duration;
       meeting.status = 'completed';
       if (meeting.sonioxUsage?.startedAt) {
         meeting.sonioxUsage = {
           ...meeting.sonioxUsage,
-          endedAt: new Date().toISOString(),
+          endedAt: new Date(endedAt || Date.now()).toISOString(),
           billableDurationSeconds: duration,
-          estimatedCostUsd: this._estimateSonioxCost(duration)
+          estimatedCostUsd: this._estimateSonioxCost(duration, meeting.sonioxUsage.pricingUsdPerHour ?? this.SONIOX_REALTIME_USD_PER_HOUR)
         };
       }
       Storage.saveMeeting(meeting);
@@ -438,6 +450,32 @@ const App = {
     } finally {
       this._recordingSaveInProgress = false;
     }
+  },
+
+  // The computer slept mid-recording (lid closed without Stop & Save). Save the
+  // meeting as it was when it fell asleep and say so, since the user may only
+  // look at this tab much later.
+  async _saveAfterSleep(meetingId, sleptAt, wokeAt) {
+    if (this._activeRecordingMeetingId !== meetingId) return;
+    this._logClientEvent('info', 'recording_saved_after_sleep', 'The computer slept during a recording; saved it', {
+      meetingId,
+      sleptSeconds: Math.round((wokeAt - sleptAt) / 1000)
+    });
+    const saved = await this._saveActiveRecording(meetingId, { endedAt: sleptAt });
+    if (!saved) return; // the error toast is shown and Stop & Save still works
+
+    this.navigate(`meeting/${meetingId}`, { force: true });
+    const when = new Date(sleptAt).toLocaleString([], { dateStyle: 'medium', timeStyle: 'short' });
+    this.showModal(`
+      <div class="modal-header">
+        <h3>Recording saved while the computer slept</h3>
+        <button class="btn btn-ghost btn-icon" onclick="App.closeModal()">✕</button>
+      </div>
+      <p class="text-sm text-secondary">This meeting was still recording when the computer went to sleep (${Utils.escapeHtml(when)}). MeetNote stopped it and saved everything up to that moment. The time asleep is not counted in its length.</p>
+      <div class="modal-footer">
+        <button class="btn btn-primary" onclick="App.closeModal()">OK</button>
+      </div>
+    `);
   },
 
   async _discardActiveRecording(meetingId) {
@@ -655,7 +693,8 @@ const App = {
       soniox: 'Soniox',
       deepgram: 'Deepgram',
       whisper: 'OpenAI Whisper',
-      google: 'Google Speech-to-Text'
+      google: 'Google Speech-to-Text',
+      azure: 'Azure Speech'
     })[id] || id || 'Speech-to-text';
   },
 
@@ -737,14 +776,94 @@ const App = {
      VIEW: New Meeting
      ══════════════════════════════════════════ */
 
-  _renderNewMeeting() {
+  // Meeting setup modes. Each one offers only the languages it is for; the
+  // Khmer mode (Cambodia market) records with Azure Speech only.
+  _SETUP_MODES: [
+    { id: 'single', label: 'Single language' },
+    { id: 'multi', label: 'Multi-language' },
+    { id: 'khmer', label: 'Khmer (Cambodia)' }
+  ],
+
+  // Language choices and defaults for one setup mode.
+  _setupModeConfig(mode) {
     const settings = Storage.getSettings();
     const languages = Transcriber.getSupportedLanguages();
-    const langOptions = `<option value="auto" ${settings.language === 'auto' ? 'selected' : ''}>Auto-detect multilingual (Recommended)</option>` + languages.map(l =>
-      `<option value="${l.code}" ${l.code === settings.language ? 'selected' : ''}>${l.name}</option>`
+    const byCode = code => languages.find(language => language.code === code);
+    const targets = Transcriber.getTranslationLanguages();
+    const target = code => targets.find(language => language.sonioxCode === code);
+    const pairs = Transcriber.getTranslationPairs();
+    const toChoice = language => ({ value: language.code, name: language.name });
+    const toTarget = language => ({ value: language.sonioxCode, name: language.name });
+
+    if (mode === 'multi') {
+      return {
+        provider: '',
+        spoken: [{ value: 'auto', name: 'Auto-detect — people switch languages' }],
+        spokenDefault: 'auto',
+        targets: pairs.map(pair => ({ value: pair.code, name: pair.name })),
+        targetDefault: pairs[0]?.code || '',
+        help: 'English (or another language) is translated to Tiếng Việt, and Tiếng Việt to English. With Soniox, a third language is transcribed but not translated.'
+      };
+    }
+    if (mode === 'khmer') {
+      return {
+        provider: 'azure',
+        spoken: ['km-KH', 'auto-km-vi-en', 'vi-VN', 'en-US'].map(byCode).filter(Boolean).map(toChoice),
+        spokenDefault: 'km-KH',
+        targets: [...['vi', 'en', 'km'].map(target).filter(Boolean).map(toTarget), ...pairs.map(pair => ({ value: pair.code, name: pair.name }))],
+        targetDefault: 'vi',
+        help: 'For meetings in Cambodia. Records and translates with Azure Speech only (add the Azure Speech key and region in Settings). Soniox and Deepgram cannot hear Khmer.'
+      };
+    }
+    // One language that Soniox/Deepgram can hear (Khmer lives in its own mode).
+    const spoken = languages.filter(language => language.liveSupported !== false).map(toChoice);
+    const singleTargets = targets.filter(language => language.sonioxCode !== 'km').map(toTarget);
+    return {
+      provider: '',
+      spoken,
+      spokenDefault: spoken.some(choice => choice.value === settings.language) ? settings.language : 'vi-VN',
+      targets: singleTargets,
+      targetDefault: singleTargets.some(choice => choice.value === settings.translationLanguage) ? settings.translationLanguage : '',
+      help: 'One spoken language, translated into one language, with the speech provider chosen in Settings.'
+    };
+  },
+
+  // The spoken-language and Translate To fields of one setup mode.
+  _setupModeFields(mode) {
+    const config = this._setupModeConfig(mode);
+    const options = (choices, selected) => choices.map(choice =>
+      `<option value="${Utils.escapeHtml(choice.value)}" ${choice.value === selected ? 'selected' : ''}>${Utils.escapeHtml(choice.name)}</option>`
     ).join('');
-    const translationOptions = Transcriber.getTranslationLanguages().map(language =>
-      `<option value="${language.sonioxCode}" ${language.sonioxCode === settings.translationLanguage ? 'selected' : ''}>${language.name}</option>`
+    return `
+      <p class="text-sm text-secondary" style="max-width: 65ch; text-wrap: pretty;">${Utils.escapeHtml(config.help)}</p>
+      <div class="input-group">
+        <label for="meeting-language">Spoken Language</label>
+        <select class="input" id="meeting-language" ${config.spoken.length === 1 ? 'disabled' : ''}>
+          ${options(config.spoken, config.spokenDefault)}
+        </select>
+      </div>
+      <div class="input-group">
+        <label for="meeting-translation-language">Translate To</label>
+        <select class="input" id="meeting-translation-language">
+          <option value="" ${config.targetDefault ? '' : 'selected'}>Off — original transcript only</option>
+          ${options(config.targets, config.targetDefault)}
+        </select>
+        <span class="text-xs text-tertiary" id="meeting-translation-help"></span>
+      </div>
+    `;
+  },
+
+  // Open the setup on the mode of the latest meeting that recorded one.
+  _defaultSetupMode() {
+    const last = Storage.getAllMeetings().find(meeting => meeting.meetingMode);
+    if (this._SETUP_MODES.some(mode => mode.id === last?.meetingMode)) return last.meetingMode;
+    return Transcriber.getTranslationPairs().some(pair => pair.code === Storage.getSettings().translationLanguage) ? 'multi' : 'single';
+  },
+
+  _renderNewMeeting() {
+    const mode = this._defaultSetupMode();
+    const modeTabs = this._SETUP_MODES.map(item =>
+      `<button type="button" class="tab ${item.id === mode ? 'active' : ''}" data-setup-mode="${item.id}" role="tab" aria-selected="${item.id === mode}">${Utils.escapeHtml(item.label)}</button>`
     ).join('');
 
     return `
@@ -764,20 +883,12 @@ const App = {
             </div>
 
             <div class="input-group">
-              <label for="meeting-language">Spoken Language</label>
-              <select class="input" id="meeting-language">
-                ${langOptions}
-              </select>
-              <span class="text-xs text-tertiary">Choose Auto when people may switch between Vietnamese, English, or other languages.</span>
+              <label>Meeting Type</label>
+              <div class="tabs" role="tablist" id="meeting-mode-tabs" data-mode="${mode}">${modeTabs}</div>
             </div>
 
-            <div class="input-group">
-              <label for="meeting-translation-language">Translate To</label>
-              <select class="input" id="meeting-translation-language">
-                <option value="">Off — original transcript only</option>
-                ${translationOptions}
-              </select>
-              <span class="text-xs text-tertiary" id="meeting-translation-help"></span>
+            <div class="flex flex-col gap-5" id="meeting-mode-fields">
+              ${this._setupModeFields(mode)}
             </div>
           </div>
 
@@ -824,49 +935,70 @@ const App = {
   },
 
   _bindNewMeeting() {
-    const translationSelect = document.getElementById('meeting-translation-language');
-    const translationHelp = document.getElementById('meeting-translation-help');
+    const modeTabs = document.getElementById('meeting-mode-tabs');
+    const modeFields = document.getElementById('meeting-mode-fields');
+    const currentMode = () => modeTabs?.dataset.mode || 'single';
+    modeTabs?.querySelectorAll('[data-setup-mode]').forEach(tab => {
+      tab.addEventListener('click', () => {
+        const mode = tab.dataset.setupMode;
+        if (mode === currentMode()) return;
+        modeTabs.dataset.mode = mode;
+        modeTabs.querySelectorAll('[data-setup-mode]').forEach(item => {
+          const active = item === tab;
+          item.classList.toggle('active', active);
+          item.setAttribute('aria-selected', String(active));
+        });
+        modeFields.innerHTML = this._setupModeFields(mode);
+        bindTranslationHelp();
+      });
+    });
+
+    const bindTranslationHelp = () => {
+      const translationSelect = document.getElementById('meeting-translation-language');
+      translationSelect?.addEventListener('change', updateTranslationHelp);
+      updateTranslationHelp();
+    };
     const updateTranslationHelp = () => {
+      const translationSelect = document.getElementById('meeting-translation-language');
+      const translationHelp = document.getElementById('meeting-translation-help');
       if (!translationSelect || !translationHelp) return;
       if (!translationSelect.value) {
         translationHelp.textContent = 'Realtime speech-to-text stays on and shows the original words in each detected spoken language.';
         return;
       }
       const targetName = translationSelect.selectedOptions[0]?.textContent?.trim() || translationSelect.value;
+      if (translationSelect.value === 'pair-vi-en') {
+        translationHelp.textContent = 'Tiếng Việt is translated to English and English to Tiếng Việt. With Soniox, other languages are transcribed but not translated; with Azure Speech (Khmer), they are translated to Tiếng Việt.';
+        return;
+      }
       translationHelp.textContent = `Realtime speech-to-text keeps the original transcript and adds a live translation to ${targetName}.`;
     };
-    translationSelect?.addEventListener('change', updateTranslationHelp);
-    updateTranslationHelp();
+    bindTranslationHelp();
+
+    // Language, translation and provider chosen by the active setup mode.
+    const readSetup = () => {
+      const mode = currentMode();
+      return {
+        title: document.getElementById('meeting-title').value.trim() || 'Untitled Meeting',
+        participants: document.getElementById('meeting-participants').value
+          .split(',').map(p => p.trim()).filter(Boolean),
+        language: document.getElementById('meeting-language').value,
+        translationLanguage: document.getElementById('meeting-translation-language').value,
+        meetingMode: mode,
+        sttProvider: this._setupModeConfig(mode).provider
+      };
+    };
 
     document.getElementById('start-recording-btn')?.addEventListener('click', () => {
-      const title = document.getElementById('meeting-title').value.trim() || 'Untitled Meeting';
-      const participants = document.getElementById('meeting-participants').value
-        .split(',').map(p => p.trim()).filter(Boolean);
-      const language = document.getElementById('meeting-language').value;
-      const translationLanguage = document.getElementById('meeting-translation-language').value;
       const captureSystemAudio = document.getElementById('setup-system-audio')?.checked || false;
-
-      const meeting = Storage.saveMeeting({
-        title,
-        participants,
-        language,
-        translationLanguage,
-        captureSystemAudio,
-        status: 'draft'
-      });
+      const meeting = Storage.saveMeeting({ ...readSetup(), captureSystemAudio, status: 'draft' });
 
       this._pendingAutoStartMeetingId = meeting.id;
       this.navigate(`recording/${meeting.id}`);
     });
 
     document.getElementById('save-draft-btn')?.addEventListener('click', () => {
-      const title = document.getElementById('meeting-title').value.trim() || 'Untitled Meeting';
-      const participants = document.getElementById('meeting-participants').value
-        .split(',').map(p => p.trim()).filter(Boolean);
-      const language = document.getElementById('meeting-language').value;
-      const translationLanguage = document.getElementById('meeting-translation-language').value;
-
-      Storage.saveMeeting({ title, participants, language, translationLanguage, status: 'draft' });
+      Storage.saveMeeting({ ...readSetup(), status: 'draft' });
       this.toast('Meeting draft saved', 'success');
       this.navigate('meetings');
       this._updateMeetingsCount();
@@ -876,6 +1008,46 @@ const App = {
   /* ══════════════════════════════════════════
      VIEW: Recording
      ══════════════════════════════════════════ */
+
+  // Caption text size typed by the user, kept within the allowed px range.
+  _captionFontPx(value) {
+    const { min, max } = CaptionFeed.FONT_PX;
+    const px = Math.round(Number(value));
+    return Number.isFinite(px) && px > 0 ? Math.min(max, Math.max(min, px)) : CaptionFeed.FONT_PX.default;
+  },
+
+  // "Captions on screen" row of the recording view: what the projector shows.
+  _recordingCaptionControls(meeting) {
+    const choices = CaptionFeed.displayChoices(meeting);
+    const selectedDisplay = choices.some(choice => choice.value === meeting.captionDisplay) ? meeting.captionDisplay : choices[0].value;
+    const { min, max } = CaptionFeed.FONT_PX;
+    const savedPx = Number(meeting.captionFontPx);
+    const fontPx = savedPx >= min && savedPx <= max ? Math.round(savedPx) : CaptionFeed.FONT_PX.default;
+    const displayOptions = choices.map(choice =>
+      `<option value="${Utils.escapeHtml(choice.value)}" ${choice.value === selectedDisplay ? 'selected' : ''}>${Utils.escapeHtml(choice.label)}</option>`
+    ).join('');
+    return `
+      <div class="recording-captions">
+        <span class="text-sm" style="font-weight: 600;">Captions on screen</span>
+        <label class="recording-captions-field">
+          <span class="text-xs text-tertiary">Show in</span>
+          <select class="input" id="rec-caption-display">${displayOptions}</select>
+        </label>
+        <label class="recording-captions-field">
+          <span class="text-xs text-tertiary">Text size (px, ${min}–${max})</span>
+          <span class="flex items-center gap-2">
+            <input type="number" class="input" id="rec-caption-size" min="${min}" max="${max}" step="1" value="${fontPx}" style="width: 90px; min-width: 0;" aria-label="Caption text size in pixels">
+            <span class="text-sm text-secondary">px</span>
+          </span>
+        </label>
+        <button type="button" class="btn btn-secondary btn-sm" id="rec-caption-overlay" title="Floating captions over full-screen slides (MeetNote Mac app)">Show over slides</button>
+        <button type="button" class="btn btn-secondary btn-sm" id="rec-caption-hide" title="Turn the floating captions off (Control+Option+C toggles them from any app)">Hide</button>
+        <button type="button" class="btn btn-ghost btn-sm" id="rec-caption-window" title="Captions in a browser window">Open in window</button>
+        <button type="button" class="btn btn-ghost btn-sm" id="rec-caption-move" title="Drag the floating captions to move them; drag an edge or corner to resize">Move / resize</button>
+        <button type="button" class="btn btn-ghost btn-sm" id="rec-caption-lock" title="Lock the floating captions in place (or double-click them)">Done</button>
+      </div>
+    `;
+  },
 
   _renderRecording(meetingId) {
     const meeting = Storage.getMeeting(meetingId);
@@ -898,7 +1070,7 @@ const App = {
 
             <div class="recording-live-metrics">
               <div class="timer-display" id="rec-timer">00:00</div>
-              <div class="text-xs text-tertiary" id="rec-cost">Soniox estimate: $0.0000</div>
+              <div class="text-xs text-tertiary" id="rec-cost">Cost estimate: $0.0000</div>
               <div class="waveform-container" id="rec-waveform">
                 ${bars}
               </div>
@@ -931,6 +1103,8 @@ const App = {
                 Press the record button to begin
               </div>
             </div>
+
+            ${this._recordingCaptionControls(meeting)}
           </div>
 
           <!-- Bottom: Original transcript and optional translation -->
@@ -938,7 +1112,7 @@ const App = {
             <section class="recording-transcript-panel">
               <div class="panel-header">
                 <h4 style="font-size: var(--text-sm);">📝 Live Transcript</h4>
-                <span class="badge badge-primary" id="rec-lang-badge">${Utils.escapeHtml(meeting.language === 'auto' ? 'Auto multilingual' : (meeting.language || 'vi-VN'))}</span>
+                <span class="badge badge-primary" id="rec-lang-badge">${Utils.escapeHtml(meeting.language === 'auto' ? 'Auto multilingual' : (meeting.language === 'auto-km-vi-en' ? 'Khmer / Việt / English' : (meeting.language || 'vi-VN')))}</span>
               </div>
               <div class="panel-body" id="rec-transcript-body">
                 <div class="empty-state" id="rec-transcript-empty" style="padding: var(--space-8);">
@@ -953,7 +1127,7 @@ const App = {
               <section class="recording-transcript-panel" id="rec-translation-section">
                 <div class="panel-header">
                   <h4 style="font-size: var(--text-sm);">🌐 Live Translation</h4>
-                  <span class="badge badge-success">→ ${Utils.escapeHtml(meeting.translationLanguage)}</span>
+                  <span class="badge badge-success">→ ${Utils.escapeHtml(Transcriber.translationLabel(meeting.translationLanguage))}</span>
                 </div>
                 <div class="panel-body" id="rec-translation-body">
                   <div class="empty-state" id="rec-translation-empty" style="padding: var(--space-8);">
@@ -1091,10 +1265,22 @@ const App = {
       }
     };
 
+    // Which live backend this meeting uses, for badges and the cost estimate.
+    const _liveOptions = { language: meeting.language || 'vi-VN', translationLanguage: meeting.translationLanguage || '', provider: meeting.sttProvider || '' };
+    const _liveLabelText = Transcriber.liveProviderLabel(_liveOptions);
+    const _live = _liveLabelText === 'Azure Speech'
+      ? {
+        label: 'Azure Speech',
+        provider: 'azure',
+        model: _liveOptions.translationLanguage ? 'speech-translation' : 'realtime',
+        rate: _liveOptions.translationLanguage ? this.AZURE_LIVE_TRANSLATION_USD_PER_HOUR : this.AZURE_LIVE_USD_PER_HOUR
+      }
+      : { label: _liveLabelText, provider: _liveLabelText.toLowerCase(), model: _liveLabelText === 'Soniox' ? 'stt-rt-v5' : 'nova-3', rate: this.SONIOX_REALTIME_USD_PER_HOUR };
+
     // Recorder callbacks
     Recorder.onTick = (seconds) => {
       timerEl.textContent = Utils.formatDuration(seconds);
-      costEl.textContent = `Soniox estimate: ${this._formatUsd(this._estimateSonioxCost(seconds))}`;
+      costEl.textContent = `${_live.label} estimate: ${this._formatUsd(this._estimateSonioxCost(seconds, _live.rate))}`;
     };
 
     Recorder.onWaveform = (data) => {
@@ -1104,8 +1290,43 @@ const App = {
     Recorder.onStop = null;
     Recorder.onChunk = chunk => Transcriber.sendAudio(chunk);
 
+    // Captions on the projector screen follow the live results.
+    const captionChoices = CaptionFeed.displayChoices(meeting);
+    const captionDisplay = document.getElementById('rec-caption-display');
+    const captionSize = document.getElementById('rec-caption-size');
+    const captionSettings = () => ({
+      bands: (captionChoices.find(choice => choice.value === captionDisplay?.value) || captionChoices[0]).bands,
+      fontPx: this._captionFontPx(captionSize?.value),
+      title: meeting.title
+    });
+    const onCaptionSettingsChange = () => {
+      captionSize.value = this._captionFontPx(captionSize.value); // show the size actually used
+      Storage.saveMeeting({ id: meetingId, captionDisplay: captionDisplay.value, captionFontPx: this._captionFontPx(captionSize.value) });
+      CaptionFeed.configure(captionSettings());
+    };
+    captionDisplay?.addEventListener('change', onCaptionSettingsChange);
+    captionSize?.addEventListener('change', onCaptionSettingsChange);
+    // Resize live while typing or stepping, so the size can be judged on the projector.
+    let captionSizeTimer = null;
+    captionSize?.addEventListener('input', () => {
+      clearTimeout(captionSizeTimer);
+      captionSizeTimer = setTimeout(() => CaptionFeed.configure(captionSettings()), 120);
+    });
+    document.getElementById('rec-caption-hide')?.addEventListener('click', () => CaptionFeed.openOverlay('hide'));
+    document.getElementById('rec-caption-overlay')?.addEventListener('click', () => {
+      CaptionFeed.configure(captionSettings());
+      CaptionFeed.openOverlay();
+    });
+    document.getElementById('rec-caption-move')?.addEventListener('click', () => CaptionFeed.openOverlay('edit'));
+    document.getElementById('rec-caption-lock')?.addEventListener('click', () => CaptionFeed.openOverlay('lock'));
+    document.getElementById('rec-caption-window')?.addEventListener('click', () => {
+      CaptionFeed.configure(captionSettings());
+      CaptionFeed.openWindow();
+    });
+
     // Transcriber callbacks
     Transcriber.onResult = (result) => {
+      CaptionFeed.push(result);
       if (result.isFinal) {
         removeInterim(result.channel);
         addTranscriptSegment(
@@ -1126,15 +1347,25 @@ const App = {
 
     Transcriber.onStatusChange = (status) => {
       if (status === 'connecting') {
-        statusEl.innerHTML = '<span class="badge badge-warning">Connecting to Soniox…</span>';
+        statusEl.innerHTML = `<span class="badge badge-warning">Connecting to ${_live.label}…</span>`;
       } else if (status === 'listening') {
-        statusEl.innerHTML = `<span class="badge badge-recording">● Recording · ${_activeAudioMode} · Soniox live</span>`;
-      } else if (status === 'error') {
+        statusEl.innerHTML = `<span class="badge badge-recording">● Recording · ${_activeAudioMode} · ${_live.label} live</span>`;
+      } else if (status === 'reconnecting') {
+        // Audio keeps recording to disk; only the live transcript is waiting.
+        this._flushTranscriptSave(meetingId);
+        statusEl.innerHTML = `<span class="badge badge-warning">● Recording audio (${_activeAudioMode}) · transcription reconnecting…</span>`;
+        this.toast('Live transcription disconnected. Audio is still recording — reconnecting…', 'warning');
+      } else if (status === 'reconnected') {
+        statusEl.innerHTML = `<span class="badge badge-recording">● Recording · ${_activeAudioMode} · ${_live.label} live</span>`;
+        this.toast('Live transcription reconnected.', 'success');
+      } else if (status === 'paused') {
+        statusEl.innerHTML = '<span class="badge badge-warning">⏸ Paused</span>';
+      } else if (status === 'error' || (status === 'stopped' && isRecordingActive)) {
         statusEl.innerHTML = `<span class="badge badge-warning">Recording audio (${_activeAudioMode}) · transcription unavailable</span>`;
       }
     };
     Transcriber.onError = error => {
-      this.toast(error.message || 'Soniox transcription failed', 'error');
+      this.toast(error.message || `${_live.label} transcription failed`, 'error');
     };
 
     // Toggle recording
@@ -1155,7 +1386,7 @@ const App = {
         Recorder.onSystemAudioLost = () => {
           _activeAudioMode = 'Mic';
           this.toast('System audio share was stopped. Continuing with microphone only.', 'warning');
-          statusEl.innerHTML = '<span class="badge badge-recording">● Recording · Mic only · Soniox live</span>';
+          statusEl.innerHTML = `<span class="badge badge-recording">● Recording · Mic only · ${_live.label} live</span>`;
         };
 
         // Start recorder with optional system audio. Passing meetingId enables
@@ -1184,22 +1415,28 @@ const App = {
           this.toast('System audio was not captured (cancelled or unsupported). Recording mic only.', 'warning');
         }
 
+        CaptionFeed.start(meeting, captionSettings());
         const transcriptionStarted = await Transcriber.start({
           meetingId,
           title: meeting.title,
           participants: meeting.participants,
           language: meeting.language || 'vi-VN',
-          translationLanguage: meeting.translationLanguage || ''
+          translationLanguage: meeting.translationLanguage || '',
+          provider: meeting.sttProvider || '',
+          restartAudioFeed: () => Recorder.restartLiveFeed(),
+          getAudioStream: () => Recorder.getRecordingStream(),
+          getElapsedSeconds: () => Recorder.getElapsedSeconds(),
+          log: (level, event, message, context) => this._logClientEvent(level, event, message, { meetingId, ...context })
         });
 
         if (transcriptionStarted) {
           const usageMeeting = Storage.getMeeting(meetingId);
           if (usageMeeting) {
             usageMeeting.sonioxUsage = {
-              provider: 'soniox',
-              model: 'stt-rt-v5',
+              provider: _live.provider,
+              model: _live.model,
               startedAt: new Date().toISOString(),
-              pricingUsdPerHour: this.SONIOX_REALTIME_USD_PER_HOUR,
+              pricingUsdPerHour: _live.rate,
               translationEnabled: Boolean(meeting.translationLanguage),
               estimatedCostUsd: 0
             };
@@ -1210,6 +1447,9 @@ const App = {
         isRecordingActive = true;
         isRecordingStarting = false;
         this._activeRecordingMeetingId = meetingId;
+        // Closing the lid without Stop & Save: save on wake instead of
+        // recording on, wherever the computer is opened next.
+        SleepWatch.start(({ sleptAt, wokeAt }) => this._saveAfterSleep(meetingId, sleptAt, wokeAt));
         toggleBtn.classList.add('recording');
         toggleBtn.title = 'Recording...';
         pauseBtn.style.display = 'flex';
@@ -1218,7 +1458,7 @@ const App = {
         timerEl.classList.add('recording');
 
         statusEl.innerHTML = transcriptionStarted
-          ? `<span class="badge badge-recording">● Recording · ${_activeAudioMode} · Soniox live</span>`
+          ? `<span class="badge badge-recording">● Recording · ${_activeAudioMode} · ${_live.label} live</span>`
           : `<span class="badge badge-warning">Recording audio (${_activeAudioMode}) · transcription unavailable</span>`;
       }
     };
@@ -1328,7 +1568,7 @@ const App = {
       <div class="transcript-block">
         <span class="transcript-time">${Utils.formatTimestamp(seg.time)}</span>
         <div class="flex-1">
-          <div class="transcript-speaker">${Utils.escapeHtml(seg.language || meeting.translationLanguage || 'Translation')}</div>
+          <div class="transcript-speaker">${Utils.escapeHtml(seg.language || Transcriber.translationLabel(meeting.translationLanguage) || 'Translation')}</div>
           <div class="transcript-text">${Utils.escapeHtml(seg.text)}</div>
         </div>
       </div>
@@ -1417,6 +1657,10 @@ const App = {
             <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><polygon points="12 2 15.09 8.26 22 9.27 17 14.14 18.18 21.02 12 17.77 5.82 21.02 7 14.14 2 9.27 8.91 8.26 12 2"/></svg>
             Summary
           </button>
+          <button class="tab" data-tab="chat">
+            <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M21 11.5a8.38 8.38 0 0 1-.9 3.8 8.5 8.5 0 0 1-7.6 4.7 8.38 8.38 0 0 1-3.8-.9L3 21l1.9-5.7a8.38 8.38 0 0 1-.9-3.8 8.5 8.5 0 0 1 4.7-7.6 8.38 8.38 0 0 1 3.8-.9h.5a8.48 8.48 0 0 1 8 8v.5z"/></svg>
+            Ask AI
+          </button>
           ${meeting.translationLanguage ? `
             <button class="tab" data-tab="translation">
               <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M5 8l6 6"/><path d="M4 14l6-6 2-3"/><path d="M2 5h12"/><path d="M7 2h1"/><path d="M22 22l-5-10-5 10"/><path d="M14 18h6"/></svg>
@@ -1472,11 +1716,33 @@ const App = {
             </div>
           </div>
 
+          <div class="tab-content" id="tab-chat">
+            <div class="flex justify-between items-center" style="margin-bottom: var(--space-4); gap: var(--space-2); flex-wrap: wrap;">
+              <span class="text-sm text-secondary">Ask for exactly what you need — answers come only from this meeting's transcript</span>
+              <div class="flex gap-2" style="align-items:center;">
+                <select class="input input-sm" id="chat-provider" style="width: auto;" title="AI provider for answers">
+                  ${this._summaryProviderOptions()}
+                </select>
+                <button class="btn btn-ghost btn-sm" id="chat-clear" ${(meeting.chat || []).length ? '' : 'disabled'}>Clear</button>
+              </div>
+            </div>
+            <div class="card chat-thread" id="chat-messages" aria-live="polite">
+              ${this._renderChatMessages(meeting)}
+            </div>
+            <form class="chat-composer" id="chat-form">
+              <textarea class="input" id="chat-input" rows="2" maxlength="4000" placeholder="e.g. List every decision and who owns it (Enter to send, Shift+Enter for a new line)" ${(meeting.transcript || []).length ? '' : 'disabled'}></textarea>
+              <button type="submit" class="btn btn-primary btn-sm" id="chat-send" ${(meeting.transcript || []).length ? '' : 'disabled'}>Send</button>
+            </form>
+          </div>
+
           ${meeting.translationLanguage ? `
             <div class="tab-content" id="tab-translation">
               <div class="flex justify-between items-center" style="margin-bottom: var(--space-4);">
-                <span class="text-sm text-secondary">${(meeting.translations || []).length} translated segments · ${Utils.escapeHtml(meeting.translationLanguage)}</span>
+                <span class="text-sm text-secondary">${(meeting.translations || []).length} translated segments · ${Utils.escapeHtml(Transcriber.translationLabel(meeting.translationLanguage))}</span>
               </div>
+              ${meeting.translationError && !(meeting.translations || []).length ? `
+                <p class="text-sm" style="color: var(--danger, #e5484d); margin-bottom: var(--space-4);">Translation failed: ${Utils.escapeHtml(meeting.translationError)}</p>
+              ` : ''}
               ${translationHtml}
             </div>
           ` : ''}
@@ -1503,10 +1769,38 @@ const App = {
     `;
   },
 
-  _LLM_PROVIDER_NAMES: { codex: 'Codex', deepseek: 'DeepSeek', gemini: 'Google Gemini' },
+  _LLM_PROVIDER_NAMES: { codex: 'Codex', deepseek: 'DeepSeek', gemini: 'Google Gemini', anthropic: 'Anthropic Claude' },
 
   _llmProviderName(id) {
     return this._LLM_PROVIDER_NAMES[id] || id || 'the selected provider';
+  },
+
+  // Ask AI thread: stored turns, or a hint when there is nothing yet.
+  _renderChatMessages(meeting) {
+    const turns = meeting.chat || [];
+    if (turns.length) return turns.map(turn => this._chatBubbleHtml(turn)).join('');
+    const hint = (meeting.transcript || []).length
+      ? 'No questions yet. Ask for the decisions and their owners, the figures that were mentioned, a follow-up email draft — anything from this meeting.'
+      : 'This meeting has no transcript yet, so there is nothing to ask about.';
+    return `<p class="chat-empty text-sm text-tertiary">${hint}</p>`;
+  },
+
+  // One bubble per turn. Text is always escaped and shown as plain text.
+  _chatBubbleHtml(turn, extraClass = '') {
+    const role = turn.role === 'assistant' ? 'assistant' : 'user';
+    const source = role === 'assistant' && turn.provider
+      ? `<div class="chat-meta">${Utils.escapeHtml(this._llmProviderName(turn.provider))}${turn.model && turn.model !== 'default' ? ` · ${Utils.escapeHtml(turn.model)}` : ''}</div>`
+      : '';
+    return `<div class="chat-msg chat-msg-${role} ${extraClass}"><div class="chat-bubble">${Utils.escapeHtml(turn.content)}</div>${source}</div>`;
+  },
+
+  // "Translate To" options: two-way pairs first, then single target languages.
+  _translationTargetOptions(selected) {
+    const option = (value, name) =>
+      `<option value="${Utils.escapeHtml(value)}" ${value === selected ? 'selected' : ''}>${Utils.escapeHtml(name)}</option>`;
+    const pairs = Transcriber.getTranslationPairs().map(pair => option(pair.code, pair.name));
+    const singles = Transcriber.getTranslationLanguages().map(language => option(language.sonioxCode, language.name));
+    return [...pairs, ...singles].join('');
   },
 
   // Language picker for the summary. "Auto" keeps the meeting's own language.
@@ -1537,6 +1831,102 @@ const App = {
     if (gen.model && gen.model !== 'default') parts.push(gen.model);
     if (when) parts.push(when);
     return Utils.escapeHtml(parts.join(' · '));
+  },
+
+  // Ask AI tab. A turn is stored only once its answer arrives, so the saved
+  // history is always complete question/answer pairs; a failed question is
+  // shown with its error and handed back to the input for a retry.
+  _bindMeetingChat(meetingId) {
+    const form = document.getElementById('chat-form');
+    const input = document.getElementById('chat-input');
+    const thread = document.getElementById('chat-messages');
+    const sendButton = document.getElementById('chat-send');
+    const clearButton = document.getElementById('chat-clear');
+    if (!form || !input || !thread) return;
+
+    const scrollToEnd = () => { thread.scrollTop = thread.scrollHeight; };
+    document.querySelector('.tab[data-tab="chat"]')?.addEventListener('click', () => {
+      scrollToEnd();
+      if (!input.disabled) input.focus();
+    });
+
+    input.addEventListener('keydown', event => {
+      if (event.key === 'Enter' && !event.shiftKey && !event.isComposing) {
+        event.preventDefault();
+        form.requestSubmit();
+      }
+    });
+
+    form.addEventListener('submit', async event => {
+      event.preventDefault();
+      const question = input.value.trim();
+      const current = Storage.getMeeting(meetingId);
+      if (!question || form.dataset.busy || !current) return;
+
+      form.dataset.busy = '1';
+      sendButton.disabled = true;
+      input.value = '';
+      thread.querySelectorAll('.chat-empty, .chat-transient').forEach(el => el.remove());
+      thread.insertAdjacentHTML('beforeend', this._chatBubbleHtml({ role: 'user', content: question }, 'chat-transient'));
+      thread.insertAdjacentHTML('beforeend', '<div class="chat-msg chat-msg-assistant chat-pending"><div class="chat-bubble"><span class="spinner"></span> Thinking…</div></div>');
+      scrollToEnd();
+
+      try {
+        const provider = document.getElementById('chat-provider')?.value || '';
+        const { answer, generation } = await Summary.ask(current, current.chat || [], question, { provider });
+        const now = new Date().toISOString();
+        const questionTurn = { id: Utils.uuid(), role: 'user', content: question, createdAt: now };
+        const answerTurn = {
+          id: Utils.uuid(), role: 'assistant', content: answer,
+          provider: generation?.provider || '', model: generation?.model || '', createdAt: now
+        };
+        const latest = Storage.getMeeting(meetingId);
+        if (latest) {
+          latest.chat = [...(latest.chat || []), questionTurn, answerTurn];
+          Storage.saveMeeting(latest);
+        }
+        thread.querySelector('.chat-pending')?.remove();
+        thread.querySelector('.chat-transient')?.classList.remove('chat-transient');
+        thread.insertAdjacentHTML('beforeend', this._chatBubbleHtml(answerTurn));
+        if (clearButton) clearButton.disabled = false;
+      } catch (error) {
+        thread.querySelector('.chat-pending')?.remove();
+        const message = error.message || 'Could not get an answer.';
+        thread.insertAdjacentHTML('beforeend', `<div class="chat-msg chat-msg-assistant chat-msg-error chat-transient"><div class="chat-bubble">${Utils.escapeHtml(message)}</div></div>`);
+        input.value = question;
+        this.toast(message, 'error');
+      } finally {
+        delete form.dataset.busy;
+        sendButton.disabled = false;
+        input.focus();
+        scrollToEnd();
+      }
+    });
+
+    clearButton?.addEventListener('click', () => {
+      this.showModal(`
+        <div class="modal-header">
+          <h3>Clear Ask AI conversation?</h3>
+          <button class="btn btn-ghost btn-icon" onclick="App.closeModal()">✕</button>
+        </div>
+        <p class="text-sm text-secondary">This deletes every question and answer saved for this meeting. The transcript and summary stay as they are.</p>
+        <div class="modal-footer">
+          <button class="btn btn-secondary" onclick="App.closeModal()">Cancel</button>
+          <button class="btn btn-danger" id="confirm-clear-chat">Clear</button>
+        </div>
+      `);
+      document.getElementById('confirm-clear-chat').addEventListener('click', () => {
+        const current = Storage.getMeeting(meetingId);
+        if (current) {
+          current.chat = [];
+          Storage.saveMeeting(current);
+          thread.innerHTML = this._renderChatMessages(current);
+        }
+        clearButton.disabled = true;
+        this.closeModal();
+        this.toast('Conversation cleared', 'info');
+      });
+    });
   },
 
   _bindMeetingDetail(meetingId) {
@@ -1620,6 +2010,8 @@ const App = {
       btn.disabled = false;
       btn.innerHTML = `<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><polygon points="13 2 3 14 12 14 11 22 21 10 12 10 13 2"/></svg> Regenerate`;
     });
+
+    this._bindMeetingChat(meetingId);
 
     // Action items - toggle
     document.querySelectorAll('.checkbox[data-action-id]').forEach(el => {
@@ -2114,9 +2506,7 @@ const App = {
     const langOptions = `<option value="auto" ${settings.language === 'auto' ? 'selected' : ''}>Auto-detect multilingual</option>` + languages.map(l =>
       `<option value="${l.code}" ${l.code === settings.language ? 'selected' : ''}>${l.name}</option>`
     ).join('');
-    const translationOptions = Transcriber.getTranslationLanguages().map(language =>
-      `<option value="${language.sonioxCode}" ${language.sonioxCode === settings.translationLanguage ? 'selected' : ''}>${language.name}</option>`
-    ).join('');
+    const translationOptions = this._translationTargetOptions(settings.translationLanguage);
 
     return `
       <div class="view-enter" style="max-width: 700px;">
@@ -2149,7 +2539,7 @@ const App = {
           <div class="settings-row">
             <div class="settings-row-info">
               <h4>Default Translate To</h4>
-              <p>Language used for Soniox live translated captions</p>
+              <p>Language for translated captions (Khmer uses Azure Translator)</p>
             </div>
             <select class="input" id="setting-translation-language" style="width: 200px;">
               <option value="">Off</option>
@@ -2171,7 +2561,7 @@ const App = {
         <!-- Speech & Translation -->
         <div class="settings-section">
           <h3 style="margin-bottom: var(--space-2);">Speech &amp; Translation</h3>
-          <p class="text-sm text-secondary" style="margin-bottom: var(--space-4);">Secrets stay in the operating system's secure credential storage — macOS Keychain or Windows DPAPI — and are never returned to the browser. The selected provider transcribes <strong>uploaded recordings</strong>, and also <strong>live recording</strong> when it supports streaming (Soniox, Deepgram). Whisper and Google are upload-only; live recording falls back to Soniox.</p>
+          <p class="text-sm text-secondary" style="margin-bottom: var(--space-4);">Secrets stay in the operating system's secure credential storage — macOS Keychain or Windows DPAPI — and are never returned to the browser. The selected provider transcribes <strong>uploaded recordings</strong>, and also <strong>live recording</strong> when it supports streaming (Soniox, Deepgram, Azure Speech). Whisper and Google are upload-only; live recording falls back to Soniox. Khmer is always heard live by Azure Speech (it needs the Azure Speech key and region), which also shows the translation.</p>
 
           <div class="settings-row">
             <div class="settings-row-info">
@@ -2205,6 +2595,13 @@ const App = {
               </div>
               <input type="password" class="input" id="setting-stt-key" placeholder="Enter API key" autocomplete="off" style="width: 280px;">
             </div>
+            <div class="settings-row" id="stt-region-row" style="display:none;">
+              <div class="settings-row-info">
+                <h4>Region</h4>
+                <p>Region of the Speech resource, shown next to its keys in the Azure portal (e.g. southeastasia)</p>
+              </div>
+              <input type="text" class="input" id="setting-stt-region" placeholder="e.g. southeastasia" autocomplete="off" spellcheck="false" style="width: 280px;">
+            </div>
             <div class="flex gap-2" style="margin-top: var(--space-2);">
               <button class="btn btn-secondary btn-sm" id="stt-save-key">Save Key</button>
               <button class="btn btn-ghost btn-sm" id="stt-remove-key">Remove Key</button>
@@ -2213,6 +2610,10 @@ const App = {
           <div class="flex gap-2" style="margin-top: var(--space-3);">
             <button class="btn btn-secondary btn-sm" id="stt-test-key">Test Connection</button>
           </div>
+
+          <h4 style="margin: var(--space-6) 0 var(--space-2);">Azure keys</h4>
+          <p class="text-sm text-secondary" style="margin-bottom: var(--space-4);">Two separate Azure resources, each with its own key and region. <strong>Azure Speech</strong> listens: Khmer live recording and Azure uploads. <strong>Azure Translator</strong> translates text: live captions into languages Soniox lacks (for example Vietnamese → Khmer), Deepgram live captions, and uploads from providers that cannot translate. One resource's key does not work for the other.</p>
+          ${['speech', 'translator'].map(kind => this._renderAzureKeyBlock(kind, settings)).join('')}
         </div>
 
         <!-- Meeting Notes AI -->
@@ -2346,6 +2747,8 @@ const App = {
     this._bindProviderControls('stt');
     this._refreshProviders('llm');
     this._bindProviderControls('llm');
+    this._bindAzureKeyControls('speech');
+    this._bindAzureKeyControls('translator');
 
     // Resolve a provider/model selection, blocking a not-ready default. Returns
     // { provider, models } or null if the chosen provider cannot be the default.
@@ -2369,6 +2772,12 @@ const App = {
         if (!llm) return;
         const stt = resolveSelection('stt', this._PROVIDER_UI.stt);
         if (!stt) return;
+        // Keep a region typed into the visible Azure row without a key re-save.
+        const regionInput = document.getElementById('setting-stt-region');
+        if (regionInput?.value.trim() && !(await this._saveProviderRegion('stt', document.getElementById('setting-stt-provider')?.value))) return;
+        const speechRegion = document.getElementById('setting-azure-speech-region');
+        if (speechRegion?.value.trim() && !(await this._saveAzureKeyRegion('speech'))) return;
+        if (!(await this._saveAzureKeyRegion('translator'))) return;
 
         Storage.saveSettings({
           language: document.getElementById('setting-language').value,
@@ -2566,10 +2975,199 @@ const App = {
       statusBadge.textContent = label.text;
     }
     if (statusText) statusText.textContent = provider.message || '';
-    if (keyControls) keyControls.style.display = provider.needsKey ? '' : 'none';
+    // Azure Speech's key and region are managed in the always-visible Azure keys block.
+    if (keyControls) keyControls.style.display = provider.needsKey && provider.id !== 'azure' ? '' : 'none';
+    if (statusText && provider.id === 'azure') statusText.textContent = `${provider.message || ''} Key and region: Azure keys, below.`.trim();
     if (keyLabel) keyLabel.textContent = `${provider.name} API Key`;
+    const regionRow = document.getElementById(`${cfg.prefix}-region-row`);
+    const regionInput = document.getElementById(`setting-${cfg.prefix}-region`);
+    if (regionRow) regionRow.style.display = provider.needsRegion ? '' : 'none';
+    if (regionInput && provider.needsRegion) {
+      regionInput.value = (Storage.getSettings()[`${cfg.prefix}Regions`] || {})[provider.id] || '';
+    }
     if (cliSetup) cliSetup.style.display = provider.kind === 'cli' ? '' : 'none';
     if (testButton) testButton.textContent = provider.kind === 'cli' ? 'Connect / Check Codex' : 'Test Connection';
+  },
+
+  // The two Azure keys shown together in Settings. Element ids derive from
+  // `prefix` (the Translator ones keep their original ids).
+  _AZURE_KEY_UI: {
+    speech: {
+      prefix: 'azure-speech',
+      title: 'Azure Speech — listening',
+      name: 'Azure Speech',
+      keyHelp: 'Key of the Speech resource. Protected by macOS Keychain or Windows DPAPI.',
+      regionHelp: 'Location of the Speech resource, shown next to its keys in the Azure portal.',
+      regionRequired: true,
+      keyUrl: '/api/stt/providers/azure/key',
+      testUrl: '/api/stt/providers/azure/test',
+      readRegion: settings => (settings.sttRegions || {}).azure || '',
+      regionPatch: (settings, region) => ({ sttRegions: { ...(settings.sttRegions || {}), azure: region } }),
+      async status() {
+        const response = await fetch('/api/stt/providers', { cache: 'no-store' });
+        const data = await response.json();
+        if (!response.ok) throw new Error(data.error?.message || data.error || 'Could not load Azure Speech status');
+        const provider = (data.providers || []).find(item => item.id === 'azure');
+        return { state: provider?.state || 'setup_required', message: provider?.message || '' };
+      }
+    },
+    translator: {
+      prefix: 'translator',
+      title: 'Azure Translator — translation',
+      name: 'Translator',
+      keyHelp: 'Key of the Translator resource. Protected by macOS Keychain or Windows DPAPI.',
+      regionHelp: 'Location of the Translator resource. Leave empty only for a Global resource.',
+      regionRequired: false,
+      keyUrl: '/api/translator/key',
+      testUrl: '/api/translator/test',
+      readRegion: settings => settings.translatorRegion || '',
+      regionPatch: (_settings, region) => ({ translatorRegion: region }),
+      async status() {
+        const response = await fetch('/api/translator', { cache: 'no-store' });
+        const data = await response.json();
+        if (!response.ok) throw new Error(data.error?.message || data.error || 'Could not load Translator status');
+        return { state: data.configured ? 'ready' : 'setup_required', message: data.message || '' };
+      }
+    }
+  },
+
+  _renderAzureKeyBlock(kind, settings) {
+    const cfg = this._AZURE_KEY_UI[kind];
+    const p = cfg.prefix;
+    return `
+          <h4 style="margin: var(--space-4) 0 var(--space-1);">${Utils.escapeHtml(cfg.title)}</h4>
+          <div class="settings-row">
+            <div class="settings-row-info">
+              <h4>${Utils.escapeHtml(cfg.name)} status</h4>
+              <p id="${p}-status-text">Checking configuration…</p>
+            </div>
+            <span class="badge badge-warning" id="${p}-status-badge" style="white-space: nowrap;">Checking</span>
+          </div>
+          <div class="settings-row">
+            <div class="settings-row-info">
+              <h4>${Utils.escapeHtml(cfg.name)} API Key</h4>
+              <p>${Utils.escapeHtml(cfg.keyHelp)}</p>
+            </div>
+            <input type="password" class="input" id="setting-${p}-key" placeholder="Enter API key" autocomplete="off" style="width: 280px;">
+          </div>
+          <div class="settings-row">
+            <div class="settings-row-info">
+              <h4>${Utils.escapeHtml(cfg.name)} Region</h4>
+              <p>${Utils.escapeHtml(cfg.regionHelp)}</p>
+            </div>
+            <input type="text" class="input" id="setting-${p}-region" placeholder="e.g. southeastasia" autocomplete="off" spellcheck="false" style="width: 280px;" value="${Utils.escapeHtml(cfg.readRegion(settings))}">
+          </div>
+          <div class="flex gap-2" style="margin-top: var(--space-2);">
+            <button class="btn btn-secondary btn-sm" id="${p}-save-key">Save Key</button>
+            <button class="btn btn-ghost btn-sm" id="${p}-remove-key">Remove Key</button>
+            <button class="btn btn-secondary btn-sm" id="${p}-test">Test Connection</button>
+          </div>`;
+  },
+
+  async _refreshAzureKeyStatus(kind) {
+    const cfg = this._AZURE_KEY_UI[kind];
+    const text = document.getElementById(`${cfg.prefix}-status-text`);
+    const badge = document.getElementById(`${cfg.prefix}-status-badge`);
+    if (!text || !badge) return;
+    try {
+      const status = await cfg.status();
+      const label = this._PROVIDER_STATE_LABEL[status.state] || this._PROVIDER_STATE_LABEL.setup_required;
+      badge.className = `badge ${label.badge}`;
+      badge.textContent = label.text;
+      text.textContent = status.message;
+    } catch (error) {
+      badge.className = 'badge badge-warning';
+      badge.textContent = 'Unavailable';
+      text.textContent = error.message;
+    }
+  },
+
+  // Save an Azure key block's region. Returns false (and toasts) when it is
+  // malformed, or empty where the resource needs one.
+  async _saveAzureKeyRegion(kind) {
+    const cfg = this._AZURE_KEY_UI[kind];
+    const region = (document.getElementById(`setting-${cfg.prefix}-region`)?.value || '').trim().toLowerCase();
+    if ((region || cfg.regionRequired) && !/^[a-z0-9]{2,40}$/.test(region)) {
+      this.toast(`Enter the ${cfg.name} region, e.g. southeastasia${cfg.regionRequired ? '' : ' (or leave it empty for Global)'}`, 'error');
+      return false;
+    }
+    Storage.saveSettings(cfg.regionPatch(Storage.getSettings(), region));
+    await Storage.flush();
+    return true;
+  },
+
+  _bindAzureKeyControls(kind) {
+    const cfg = this._AZURE_KEY_UI[kind];
+    const p = cfg.prefix;
+    const refresh = async () => {
+      await this._refreshAzureKeyStatus(kind);
+      if (kind === 'speech') await this._refreshProviders('stt'); // keeps the provider picker in step
+    };
+    const request = async (url, options, success) => {
+      const response = await fetch(url, options);
+      const data = await response.json().catch(() => ({}));
+      if (!response.ok) throw new Error(data.error?.message || data.error || 'Request failed');
+      this.toast(data.message || success, 'success');
+    };
+    this._refreshAzureKeyStatus(kind);
+
+    document.getElementById(`${p}-save-key`)?.addEventListener('click', async () => {
+      const input = document.getElementById(`setting-${p}-key`);
+      const apiKey = input?.value.trim();
+      if (!apiKey) { this.toast('Enter an API key first', 'error'); return; }
+      try {
+        if (!(await this._saveAzureKeyRegion(kind))) return;
+        await request(cfg.keyUrl, {
+          method: 'PUT',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ apiKey })
+        }, `${cfg.name} key saved`);
+        input.value = '';
+      } catch (error) {
+        this.toast(error.message, 'error');
+      }
+      await refresh();
+    });
+
+    document.getElementById(`${p}-remove-key`)?.addEventListener('click', async () => {
+      try {
+        await request(cfg.keyUrl, { method: 'DELETE' }, `${cfg.name} key removed`);
+      } catch (error) {
+        this.toast(error.message, 'error');
+      }
+      await refresh();
+    });
+
+    document.getElementById(`${p}-test`)?.addEventListener('click', async event => {
+      const button = event.currentTarget;
+      button.disabled = true;
+      try {
+        if (!(await this._saveAzureKeyRegion(kind))) return;
+        await request(cfg.testUrl, { method: 'POST' }, `${cfg.name} connection succeeded`);
+      } catch (error) {
+        this.toast(error.message, 'error');
+      } finally {
+        button.disabled = false;
+        await refresh();
+      }
+    });
+  },
+
+  // Persist the region input for a provider that needs one. Returns false (and
+  // toasts) when the region is missing or malformed; true otherwise.
+  async _saveProviderRegion(kind, providerId) {
+    const cfg = this._PROVIDER_UI[kind];
+    const provider = (this._providerState?.[kind]?.providers || []).find(p => p.id === providerId);
+    if (!provider?.needsRegion) return true;
+    const region = (document.getElementById(`setting-${cfg.prefix}-region`)?.value || '').trim().toLowerCase();
+    if (!/^[a-z0-9]{2,40}$/.test(region)) {
+      this.toast('Enter the region of the Speech resource, e.g. southeastasia', 'error');
+      return false;
+    }
+    const regionsKey = `${cfg.prefix}Regions`;
+    Storage.saveSettings({ [regionsKey]: { ...(Storage.getSettings()[regionsKey] || {}), [providerId]: region } });
+    await Storage.flush();
+    return true;
   },
 
   _bindProviderControls(kind) {
@@ -2584,6 +3182,9 @@ const App = {
       const apiKey = input?.value.trim();
       if (!apiKey) { this.toast('Enter an API key first', 'error'); return; }
       try {
+        // Providers with a regional host (Azure) need the region saved too
+        // before the key is usable; persist it in the same click.
+        if (!(await this._saveProviderRegion(kind, providerId))) return;
         const response = await fetch(`${cfg.endpoint}/${encodeURIComponent(providerId)}/key`, {
           method: 'PUT',
           headers: { 'Content-Type': 'application/json' },
@@ -2857,7 +3458,8 @@ const App = {
           body: JSON.stringify({
             meetingId: meeting.id,
             language: meeting.language,
-            translationLanguage: meeting.translationLanguage
+            translationLanguage: meeting.translationLanguage,
+            ...(meeting.sttProvider ? { provider: meeting.sttProvider } : {})
           })
       });
       const result = await response.json().catch(() => ({}));

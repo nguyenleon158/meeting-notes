@@ -783,7 +783,8 @@
           <li>Chuyển giọng nói thành văn bản theo thời gian&nbsp;thực.</li>
           <li>Tải file ghi âm có sẵn để tạo&nbsp;transcript.</li>
           <li>Dịch trực tiếp nội dung cuộc họp khi dùng&nbsp;Soniox.</li>
-          <li>Tạo tóm tắt, quyết định và action items bằng Codex, DeepSeek hoặc&nbsp;Gemini.</li>
+          <li>Tạo tóm tắt, quyết định và action items bằng Codex, DeepSeek, Gemini hoặc Anthropic&nbsp;Claude.</li>
+          <li>Hỏi AI về từng cuộc họp (tab <strong>Ask AI</strong>) để lấy đúng ý mình cần; hội thoại được lưu theo cuộc&nbsp;họp.</li>
           <li>Sửa transcript, ghi chú, tìm kiếm và xuất từng cuộc họp ra&nbsp;Markdown.</li>
           <li>Sao lưu và khôi phục dữ liệu bằng file&nbsp;JSON.</li>
         </ul>
@@ -945,11 +946,24 @@
                 <td><span class="badge-no">Không</span></td>
                 <td>File inline khoảng 10&nbsp;MB; hỗ trợ tốt WebM/Opus, MP3, OGG, WAV và&nbsp;FLAC.</td>
               </tr>
+              <tr>
+                <td><strong>Azure Speech</strong></td>
+                <td><span class="badge-yes">Có</span></td>
+                <td><span class="badge-yes">Có</span></td>
+                <td><span class="badge-yes">Có</span></td>
+                <td>Hỗ trợ tiếng Khmer. Cần cả API key và Region (ví dụ <code>southeastasia</code>). File dưới 2&nbsp;giờ và 250&nbsp;MB. Live cần chọn ngôn ngữ nói cụ thể và không tách người&nbsp;nói.</td>
+              </tr>
             </tbody>
           </table>
         </div>
         <div class="callout info">
-          💡 Nếu chọn Whisper hoặc Google nhưng vẫn muốn ghi trực tiếp, cần cấu hình thêm Soniox vì app dùng Soniox cho luồng live&nbsp;fallback.
+          💡 Ba loại cuộc họp: <strong>Single language</strong> (một ngôn ngữ, dịch một ngôn ngữ), <strong>Multi-language</strong> (tiếng Anh hoặc tiếng khác → Việt, tiếng Việt → Anh), <strong>Khmer (Cambodia)</strong> (chỉ dùng Azure&nbsp;Speech).<br>
+          💡 Họp bằng tiếng Khmer: chọn tab <strong>Khmer (Cambodia)</strong>, ngôn ngữ nói là Khmer. Tab này luôn dùng Azure Speech (cần key và Region của Azure Speech); chọn Translate To là Tiếng Việt thì cột trái hiện tiếng Khmer, cột phải hiện tiếng Việt gần như ngay lúc nói. Gói Free F0 có 5&nbsp;giờ live mỗi&nbsp;tháng.<br>
+          💡 Họp xen kẽ Khmer, Việt, Anh: chọn ngôn ngữ nói <strong>Tự nhận: Khmer / Tiếng Việt / English</strong>. Azure nhận ngôn ngữ từng câu rồi dịch sang ngôn ngữ ở Translate To; từ đầu tiên ngay lúc đổi ngôn ngữ đôi khi bị nhận&nbsp;nhầm.<br>
+          💡 Phụ đề trên màn chiếu: ở màn hình ghi âm, chọn <strong>Show in</strong> (ngôn ngữ cho khán giả) và <strong>Text size</strong> (px), bấm <strong>Show over slides</strong> để hiện phụ đề nổi trên slide toàn màn hình; <strong>Hide</strong> hoặc Control&nbsp;+&nbsp;Option&nbsp;+&nbsp;C để tắt; <strong>Move / resize</strong> rồi <strong>Done</strong> để đổi vị trí và kích&nbsp;thước.<br>
+          💡 Họp xen tiếng Anh và tiếng Việt: chọn tab <strong>Multi-language</strong> (Translate To là Tiếng Việt ↔&nbsp;English). Câu tiếng Anh dịch ra tiếng Việt, câu tiếng Việt dịch ra tiếng Anh. Với Soniox, ngôn ngữ thứ ba chỉ được chép lại, không&nbsp;dịch.<br>
+          💡 Dịch sang Khmer (ví dụ nói tiếng Việt): nhập key và Region của Azure Translator trong Settings, rồi chọn Translate To là Khmer. Ghi âm trực tiếp sẽ dịch từng câu; upload sẽ dịch cả transcript. Gói Free được 2&nbsp;triệu ký tự mỗi&nbsp;tháng.<br>
+          💡 Nếu chọn Whisper, Google hoặc Azure nhưng vẫn muốn ghi trực tiếp, cần cấu hình thêm Soniox vì app dùng Soniox cho luồng live&nbsp;fallback.
         </div>
       </section>
 
@@ -999,7 +1013,7 @@
         <p>Codex dùng phiên đăng nhập ChatGPT đã lưu trên máy. Bạn không cần nhập OpenAI Platform API key vào MeetNote khi dùng provider&nbsp;này.</p>
 
         <div class="callout info">
-          💡 <strong>Không muốn cài Codex CLI?</strong> Có thể chọn <strong>DeepSeek</strong> hoặc <strong>Google Gemini</strong> trong <strong>Meeting Notes AI</strong>, nhập API key tương ứng, chọn <strong>Save Key</strong>, rồi <strong>Test Connection</strong>.
+          💡 <strong>Không muốn cài Codex CLI?</strong> Có thể chọn <strong>DeepSeek</strong>, <strong>Google Gemini</strong> hoặc <strong>Anthropic Claude</strong> trong <strong>Meeting Notes AI</strong>, nhập API key tương ứng, chọn <strong>Save Key</strong>, rồi <strong>Test Connection</strong>. API key của Anthropic lấy tại console.anthropic.com (tài khoản cần có&nbsp;credit).
         </div>
       </section>
 
@@ -1028,6 +1042,7 @@
           <li>Nên đeo tai nghe để giảm tiếng&nbsp;vọng.</li>
         </ul>
         <p>Khi kết thúc, chọn <strong>Stop Recording</strong> và chờ app lưu audio/transcript.</p>
+        <p><strong>Quên bấm Stop mà gập máy?</strong> Nếu máy ngủ (gập nắp) khi đang ghi, lúc mở máy lại MeetNote tắt mic ngay và tự lưu cuộc họp đến đúng thời điểm máy ngủ: thời gian ngủ không bị tính vào thời lượng, những gì nói sau khi mở máy không vào transcript, và app hiện thông báo đã tự lưu. Nếu app bị tắt hoặc máy hết pin khi đang ghi, cuộc họp được đánh dấu <strong>Interrupted</strong> khi mở lại app; transcript và audio đã ghi vẫn còn, thời lượng được tính theo đoạn transcript cuối&nbsp;cùng.</p>
       </section>
 
       <!-- Section 7 -->
@@ -1065,6 +1080,7 @@
         <ul>
           <li><strong>Transcript</strong> — xem, sửa trực tiếp từng đoạn và copy toàn bộ nội&nbsp;dung.</li>
           <li><strong>Summary</strong> — chọn ngôn ngữ/provider rồi chọn <strong>Generate Summary</strong>.</li>
+          <li><strong>Ask AI</strong> — gõ câu hỏi về cuộc họp và nhấn Enter (Shift+Enter để xuống dòng). Ví dụ: “Liệt kê các quyết định và người phụ trách”, “Có những con số nào được nhắc tới?”, “Viết email follow-up ngắn gửi cả nhóm”. AI chỉ trả lời dựa trên transcript của cuộc họp, nhớ các câu hỏi trước nên có thể hỏi tiếp (“rút gọn lại”, “dịch sang tiếng Anh”). Hội thoại được lưu theo cuộc họp; chọn <strong>Clear</strong> để xóa. Nếu câu hỏi bị lỗi (ví dụ chưa có API key), câu hỏi được trả lại ô nhập để thử&nbsp;lại.</li>
           <li><strong>Translation</strong> — xem bản dịch nếu cuộc họp có bật&nbsp;dịch.</li>
           <li><strong>Actions</strong> — xem action items AI trích xuất, thêm thủ công, đánh dấu hoàn thành hoặc&nbsp;xóa.</li>
           <li><strong>Notes</strong> — nhập ghi chú riêng và chọn <strong>Save Notes</strong>.</li>
@@ -1090,7 +1106,7 @@
         <h3>Backup trong app</h3>
         <p>Vào <strong>Settings → Data Management</strong>:</p>
         <ul>
-          <li><strong>Export Backup</strong> — xuất metadata, transcript, summary, notes, action items và settings không chứa&nbsp;secret.</li>
+          <li><strong>Export Backup</strong> — xuất metadata, transcript, summary, notes, action items, hội thoại Ask AI và settings không chứa&nbsp;secret.</li>
           <li><strong>Import Backup</strong> — khôi phục từ file JSON đã&nbsp;xuất.</li>
           <li><strong>Clear All Data</strong> — xóa dữ liệu trong app; cần kiểm tra kỹ trước khi xác&nbsp;nhận.</li>
         </ul>
@@ -1133,7 +1149,7 @@
         <h3>Dữ liệu nào đi ra Internet?</h3>
         <ul>
           <li>Audio được gửi tới provider speech-to-text đã chọn để tạo&nbsp;transcript.</li>
-          <li>Transcript được gửi tới Codex, DeepSeek hoặc Gemini khi bạn yêu cầu tạo&nbsp;summary/title.</li>
+          <li>Transcript được gửi tới Codex, DeepSeek, Gemini hoặc Anthropic Claude khi bạn yêu cầu tạo summary/title, hoặc khi hỏi trong tab Ask AI (kèm câu hỏi và các câu hỏi/trả lời trước đó của cuộc&nbsp;họp).</li>
           <li>Dữ liệu cuộc họp, audio và transcript vẫn được lưu cục bộ trong thư mục MeetNote trên&nbsp;máy.</li>
         </ul>
         <div class="callout warning">

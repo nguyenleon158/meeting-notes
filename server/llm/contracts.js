@@ -148,6 +148,19 @@ function normalizeTitle(raw, provider) {
 }
 
 /**
+ * Coerce a raw provider object into the canonical chat-answer contract.
+ * @returns {{answer:string}}
+ */
+function normalizeChat(raw, provider) {
+  const source = raw && typeof raw === 'object' && !Array.isArray(raw) ? raw : parseJsonLoose(raw);
+  const answer = cleanString(source?.answer, 20000);
+  if (!answer) {
+    throw llmError(LLM_ERROR.INVALID_OUTPUT, 'The provider returned an empty answer.', { provider });
+  }
+  return { answer };
+}
+
+/**
  * Call a text-producing model, normalize its output, and on the first
  * schema failure ask it to repair the JSON exactly once. No extra meeting
  * data is sent during repair — only the prior malformed answer.
@@ -205,6 +218,7 @@ module.exports = {
   parseJsonLoose,
   normalizeSummary,
   normalizeTitle,
+  normalizeChat,
   withRepair,
   withRetry
 };

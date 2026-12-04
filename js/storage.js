@@ -18,7 +18,9 @@ const Storage = {
     llmProvider: 'codex',
     llmModels: {},
     sttProvider: 'soniox',
-    sttModels: {}
+    sttModels: {},
+    sttRegions: {},
+    translatorRegion: ''
   },
   _meetings: [],
   _settings: {},
@@ -70,12 +72,19 @@ const Storage = {
         return {
           ...meeting,
           status: 'interrupted',
+          // Length is only written by Stop & Save; the transcript tells how long it ran.
+          duration: meeting.duration || this._durationFromTranscript(meeting),
           interruptedAt,
           updatedAt: interruptedAt,
           sonioxUsage: meeting.sonioxUsage
             ? { ...meeting.sonioxUsage, endedAt: meeting.sonioxUsage.endedAt || interruptedAt }
             : meeting.sonioxUsage
         };
+      }
+      // Meetings interrupted before this recovery existed still show 0 minutes.
+      if (meeting.status === 'interrupted' && !meeting.duration && this._durationFromTranscript(meeting) > 0) {
+        recovered = true;
+        return { ...meeting, duration: this._durationFromTranscript(meeting) };
       }
       // `processing` meetings are owned by the server job lifecycle. The server
       // marks them failed on restart (recoverInterruptedJobs). The client must
@@ -84,6 +93,16 @@ const Storage = {
     });
 
     if (recovered) this._saveMeetings(meetings);
+  },
+
+  /** Seconds up to the start of the last transcript segment (0 when there is none). */
+  _durationFromTranscript(meeting) {
+    const last = (Array.isArray(meeting.transcript) ? meeting.transcript : [])
+      .reduce((max, segment) => {
+        const time = Number(segment?.time);
+        return Number.isFinite(time) && time > max ? time : max;
+      }, 0);
+    return Math.ceil(last);
   },
 
   _readLegacyMeetings() {
@@ -410,7 +429,7 @@ const Storage = {
       translations,
       sonioxUsage: meeting.sonioxUsage && typeof meeting.sonioxUsage === 'object'
         ? {
-            provider: ['soniox', 'deepgram', 'whisper', 'google'].includes(meeting.sonioxUsage.provider)
+            provider: ['soniox', 'deepgram', 'whisper', 'google', 'azure'].includes(meeting.sonioxUsage.provider)
               ? meeting.sonioxUsage.provider
               : 'soniox',
             model: string(meeting.sonioxUsage.model, 'stt-rt-v5', 100),
@@ -437,11 +456,30 @@ const Storage = {
         ? meeting.summaryGeneration
         : null,
       actionItems,
+      // Ask-AI conversation about this meeting; travels with backups.
+      chat: Array.isArray(meeting.chat)
+        ? meeting.chat.slice(0, 2000)
+            .filter(turn => turn && (turn.role === 'user' || turn.role === 'assistant'))
+            .map(turn => ({
+              id: string(turn.id, Utils.uuid(), 128),
+              role: turn.role,
+              content: string(turn.content, '', 20000),
+              provider: string(turn.provider, '', 40),
+              model: string(turn.model, '', 100),
+              createdAt: string(turn.createdAt, new Date().toISOString(), 64)
+            }))
+            .filter(turn => turn.content)
+        : [],
       notes: string(meeting.notes, '', 200000),
       audioId: null,
       audioBlob: null,
       language: string(meeting.language, this.DEFAULT_SETTINGS.language, 20),
       translationLanguage: string(meeting.translationLanguage, '', 20),
+      meetingMode: ['single', 'multi', 'khmer'].includes(meeting.meetingMode) ? meeting.meetingMode : '',
+      sttProvider: ['soniox', 'deepgram', 'whisper', 'google', 'azure'].includes(meeting.sttProvider) ? meeting.sttProvider : '',
+      captionDisplay: string(meeting.captionDisplay, '', 20),
+      captionFontPx: Number.isFinite(Number(meeting.captionFontPx)) ? Math.min(120, Math.max(5, Math.round(Number(meeting.captionFontPx)))) : null,
+      translationError: string(meeting.translationError, '', 500),
       createdAt: string(meeting.createdAt, new Date().toISOString(), 64),
       updatedAt: string(meeting.updatedAt, new Date().toISOString(), 64)
     };
@@ -469,18 +507,23 @@ const Storage = {
       autoSave: source.autoSave !== false,
       showTimestamps: source.showTimestamps !== false,
       // Provider selection travels with backups; API keys never do.
-      llmProvider: ['codex', 'deepseek', 'gemini'].includes(source.llmProvider)
+      llmProvider: ['codex', 'deepseek', 'gemini', 'anthropic'].includes(source.llmProvider)
         ? source.llmProvider
         : this.DEFAULT_SETTINGS.llmProvider,
       llmModels: source.llmModels && typeof source.llmModels === 'object' && !Array.isArray(source.llmModels)
         ? source.llmModels
         : {},
-      sttProvider: ['soniox', 'deepgram', 'whisper', 'google'].includes(source.sttProvider)
+      sttProvider: ['soniox', 'deepgram', 'whisper', 'google', 'azure'].includes(source.sttProvider)
         ? source.sttProvider
         : this.DEFAULT_SETTINGS.sttProvider,
       sttModels: source.sttModels && typeof source.sttModels === 'object' && !Array.isArray(source.sttModels)
         ? source.sttModels
-        : {}
+        : {},
+      // Regions are resource locations, not secrets, so they travel too.
+      sttRegions: source.sttRegions && typeof source.sttRegions === 'object' && !Array.isArray(source.sttRegions)
+        ? source.sttRegions
+        : {},
+      translatorRegion: typeof source.translatorRegion === 'string' ? source.translatorRegion.slice(0, 40) : ''
     };
   },
 

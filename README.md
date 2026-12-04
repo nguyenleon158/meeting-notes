@@ -7,10 +7,13 @@ turns transcripts into summaries, decisions, and action items.
 ## Highlights
 
 - Live recording with optional system audio capture
-- Speech-to-text through Soniox, Deepgram, OpenAI Whisper, or Google Speech-to-Text
-- Live translation with Soniox
-- AI summaries and title suggestions through Codex, DeepSeek, or Google Gemini
+- Speech-to-text through Soniox, Deepgram, OpenAI Whisper, Google Speech-to-Text, or Azure Speech (adds Khmer), with Azure Translator for translations the speech provider cannot do (e.g. Vietnamese → Khmer live captions), and a two-way Vietnamese ↔ English translation mode
+- Live translation with Soniox, or with Azure Speech for Khmer (e.g. Khmer speech → Vietnamese captions), including meetings that switch between Khmer, Vietnamese and English
+- Live captions over full-screen slides (macOS app): a floating, click-through caption window in the audience's language, with adjustable text size and position
+- AI summaries and title suggestions through Codex, DeepSeek, Google Gemini, or Anthropic Claude
+- Ask AI: a per-meeting chat that answers free-form questions from the transcript (decisions and owners, figures, an email draft…), saved with the meeting
 - Local meeting library with search, backup, export, and multi-select deletion
+- A recording left running when the computer sleeps (lid closed) is saved automatically on wake, ending at the moment of sleep; interrupted meetings keep their length from the transcript
 - Rotating diagnostic logs and downloadable JSON bug reports
 - Provider keys protected by macOS Keychain or Windows DPAPI
 
@@ -21,7 +24,8 @@ local-first, but it is not an offline-only app:
 
 - Audio is sent to the speech-to-text provider selected by the user.
 - Transcript text is sent to the selected AI provider when the user requests a
-  summary or title.
+  summary or title, or asks a question in Ask AI (together with the question and
+  that meeting's earlier Ask AI turns).
 - Bug reports are created locally and downloaded as JSON. MeetNote does not send
   them automatically.
 

@@ -9,6 +9,9 @@ const { Transform } = require('stream');
 const { spawn } = require('child_process');
 const { createLlmService, DEFAULT_PROVIDER } = require('./server/llm');
 const { createSttService, DEFAULT_PROVIDER: DEFAULT_STT_PROVIDER } = require('./server/stt');
+const { createAzureTranslator, MAX_CHARS_PER_REQUEST: MAX_TRANSLATE_CHARS, MAX_ITEMS_PER_REQUEST: MAX_TRANSLATE_ITEMS } = require('./server/translate/azure-translator');
+const { parseTranslationPair } = require('./server/translate/translation-pairs');
+const { createCaptionRelay } = require('./server/captions/caption-relay');
 
 const HOST = '127.0.0.1';
 const PORT = Number(process.env.PORT) || 8765;
@@ -27,6 +30,8 @@ const BUG_REPORTS_DIR = path.join(STORAGE_DIR, 'bug-reports');
 const APP_VERSION = require('./package.json').version;
 const SUMMARY_SCHEMA_FILE = path.join(ROOT_DIR, 'schemas', 'meeting-summary.schema.json');
 const TITLE_SCHEMA_FILE = path.join(ROOT_DIR, 'schemas', 'meeting-title.schema.json');
+const CHAT_SCHEMA_FILE = path.join(ROOT_DIR, 'schemas', 'meeting-chat.schema.json');
+const CHAT_QUESTION_MAX_CHARS = 4000;
 const MAX_JSON_BYTES = 20 * 1024 * 1024;
 const MAX_AUDIO_BYTES = 2 * 1024 * 1024 * 1024;
 const MAX_CODEX_OUTPUT_BYTES = 4 * 1024 * 1024;
@@ -99,9 +104,12 @@ async function readJson(filePath, fallback) {
 }
 
 async function atomicWriteJson(filePath, value) {
-  const tempPath = `${filePath}.${process.pid}.${crypto.randomUUID()}.tmp`;
+  // Write beside the real file: renaming over a symlinked data file would
+  // replace the link with a copy and split the data in two.
+  const targetPath = await fsp.realpath(filePath).catch(() => filePath);
+  const tempPath = `${targetPath}.${process.pid}.${crypto.randomUUID()}.tmp`;
   await fsp.writeFile(tempPath, `${JSON.stringify(value, null, 2)}\n`, 'utf8');
-  await fsp.rename(tempPath, filePath);
+  await fsp.rename(tempPath, targetPath);
 }
 
 function sanitizeDiagnosticValue(value, depth = 0) {
@@ -169,7 +177,7 @@ async function summarizeAudioStorage() {
 function safeSettingsForDiagnostics(settings) {
   const allowed = [
     'language', 'translationLanguage', 'theme', 'uiLanguage', 'autoSave',
-    'showTimestamps', 'llmProvider', 'llmModels', 'sttProvider', 'sttModels'
+    'showTimestamps', 'llmProvider', 'llmModels', 'sttProvider', 'sttModels', 'sttRegions', 'translatorRegion'
   ];
   return Object.fromEntries(allowed.filter(key => settings[key] !== undefined).map(key => [key, settings[key]]));
 }
@@ -679,6 +687,47 @@ const stt = createSttService({
   getSettings: () => readJson(SETTINGS_FILE, {})
 });
 
+// Text translation for targets the speech provider cannot translate into
+// (uploads from non-Soniox providers, and live captions such as vi → km).
+// The key lives in the OS credential store; the region in settings.json.
+const TRANSLATOR_KEYCHAIN_ACCOUNT = 'azure-translator-key';
+const translator = createAzureTranslator({
+  timeoutMs: 30_000,
+  getKey: async () => (process.env.AZURE_TRANSLATOR_KEY || '').trim() ||
+    (await readKeychainSecret(TRANSLATOR_KEYCHAIN_ACCOUNT)) || '',
+  getRegion: async () => {
+    const fromEnv = (process.env.AZURE_TRANSLATOR_REGION || '').trim();
+    if (fromEnv) return fromEnv;
+    const settings = await readJson(SETTINGS_FILE, {});
+    return typeof settings?.translatorRegion === 'string' ? settings.translatorRegion : '';
+  }
+});
+
+// Fill in a translation for uploads whose provider returned none. A failure
+// keeps the transcript and is reported on the meeting instead of failing it.
+async function translateTranscriptIfNeeded(result, targetLanguage) {
+  if (!targetLanguage || (result.translations || []).length || !(result.transcript || []).length) {
+    return { translations: result.translations || [], translationError: '' };
+  }
+  try {
+    const texts = result.transcript.map(segment => segment.text);
+    // A two-way pair picks each segment's target from its spoken language.
+    const { translations: translated, targets } = parseTranslationPair(targetLanguage)
+      ? await translator.translatePair(texts, targetLanguage, result.transcript.map(segment => segment.language || ''))
+      : { translations: await translator.translate(texts, targetLanguage), targets: [] };
+    const translations = result.transcript
+      .map((segment, index) => ({ text: translated[index], time: segment.time, speaker: segment.speaker, language: targets[index] || targetLanguage }))
+      .filter(segment => segment.text);
+    return { translations, translationError: '' };
+  } catch (error) {
+    logEvent('warn', 'translation.failed', { provider: 'azure-translator', code: error.llmCode || '', message: error.message });
+    return { translations: [], translationError: error.message || 'Translation failed.' };
+  }
+}
+
+// Live captions for the caption screen (floating overlay or a browser window).
+const captions = createCaptionRelay();
+
 // ── Server-owned transcription job lifecycle ──────────────────────────────────
 // In-memory map of running jobs (meetingId → { jobId, promise }). Used for
 // dedupe within a single process; jobs.json is the source of truth across
@@ -738,9 +787,11 @@ async function runTranscriptionJob(job) {
     const duration = Number(result.duration) || 0;
     const isSoniox = provider === 'soniox';
     const sonioxRate = job.translationLanguage ? 0.16 : 0.10;
+    const { translations, translationError } = await translateTranscriptIfNeeded(result, job.translationLanguage);
     await mergeTranscriptionIntoMeeting(job.meetingId, {
       transcript: Array.isArray(result.transcript) ? result.transcript : [],
-      translations: Array.isArray(result.translations) ? result.translations : [],
+      translations,
+      translationError,
       duration,
       status: 'completed',
       processingError: '',
@@ -945,6 +996,7 @@ const llm = createLlmService({
   resolveCodexBinary,
   summarySchemaFile: SUMMARY_SCHEMA_FILE,
   titleSchemaFile: TITLE_SCHEMA_FILE,
+  chatSchemaFile: CHAT_SCHEMA_FILE,
   apiTimeoutMs: LLM_API_TIMEOUT_MS,
   codexTimeoutMs: CODEX_TIMEOUT_MS,
   secretStore: {
@@ -958,6 +1010,16 @@ const llm = createLlmService({
 // Pull the meeting payload from either { meeting } or a legacy flat body.
 function extractMeetingPayload(body) {
   return body && typeof body.meeting === 'object' && body.meeting ? body.meeting : body;
+}
+
+// Prior Ask-AI turns sent with a question: role + text only. The prompt
+// builder keeps the most recent turns; this just bounds the payload.
+function sanitizeChatHistory(value) {
+  if (!Array.isArray(value)) return [];
+  return value.slice(-100)
+    .filter(turn => turn && (turn.role === 'user' || turn.role === 'assistant') && typeof turn.content === 'string')
+    .map(turn => ({ role: turn.role, content: turn.content.slice(0, 20000) }))
+    .filter(turn => turn.content.trim());
 }
 
 // Normalize a typed LLM error into the standard error envelope.
@@ -1114,6 +1176,75 @@ async function handleApi(request, response, url) {
     return true;
   }
 
+  // Azure Translator: status, key management, test, and text translation.
+  if (request.method === 'GET' && url.pathname === '/api/translator') {
+    sendJson(response, 200, await translator.getStatus());
+    return true;
+  }
+
+  if (url.pathname === '/api/translator/key' && (request.method === 'PUT' || request.method === 'DELETE')) {
+    if (request.method === 'PUT') {
+      const body = await readJsonRequest(request);
+      const apiKey = typeof body?.apiKey === 'string' ? body.apiKey.trim() : '';
+      if (!apiKey || apiKey.length > 4000) {
+        sendError(response, 400, 'Enter a valid API key');
+        return true;
+      }
+      await writeKeychainSecret(TRANSLATOR_KEYCHAIN_ACCOUNT, apiKey);
+    } else {
+      await deleteKeychainSecret(TRANSLATOR_KEYCHAIN_ACCOUNT);
+    }
+    sendJson(response, 200, { success: true });
+    return true;
+  }
+
+  if (request.method === 'POST' && (url.pathname === '/api/translator/test' || url.pathname === '/api/translate')) {
+    try {
+      if (url.pathname === '/api/translator/test') {
+        sendJson(response, 200, await translator.testConnection());
+        return true;
+      }
+      const body = await readJsonRequest(request);
+      const texts = Array.isArray(body?.texts) ? body.texts : null;
+      const to = typeof body?.to === 'string' ? body.to.slice(0, 20) : '';
+      const totalChars = texts ? texts.reduce((sum, text) => sum + (typeof text === 'string' ? text.length : 0), 0) : 0;
+      if (!texts || !to || texts.length > MAX_TRANSLATE_ITEMS || totalChars > MAX_TRANSLATE_CHARS || texts.some(text => typeof text !== 'string')) {
+        sendError(response, 400, `Send up to ${MAX_TRANSLATE_ITEMS} texts (${MAX_TRANSLATE_CHARS} characters) and a target language`);
+        return true;
+      }
+      if (parseTranslationPair(to)) {
+        const sources = Array.isArray(body?.from) ? body.from.map(value => (typeof value === 'string' ? value.slice(0, 20) : '')) : [];
+        sendJson(response, 200, await translator.translatePair(texts, to, sources));
+      } else {
+        sendJson(response, 200, { translations: await translator.translate(texts, to) });
+      }
+    } catch (error) {
+      if (error.llmCode) sendLlmError(response, error);
+      else throw error;
+    }
+    return true;
+  }
+
+  if (url.pathname === '/api/captions/stream' && request.method === 'GET') {
+    captions.subscribe(response);
+    return true;
+  }
+  if (request.method === 'POST' && url.pathname.startsWith('/api/captions')) {
+    const body = url.pathname === '/api/captions/clear' ? {} : await readJsonRequest(request);
+    if (url.pathname === '/api/captions') {
+      if (!captions.publishCaption(body)) return sendError(response, 400, 'Caption text is required'), true;
+      sendJson(response, 200, { ok: true });
+    } else if (url.pathname === '/api/captions/config') {
+      sendJson(response, 200, captions.setConfig(body));
+    } else if (url.pathname === '/api/captions/clear') {
+      captions.clear();
+      sendJson(response, 200, { ok: true });
+    } else {
+      return false;
+    }
+    return true;
+  }
+
   // Short-lived credential for a browser live-streaming session (e.g. Deepgram).
   const sttTempKeyMatch = url.pathname.match(/^\/api\/stt\/providers\/([a-z0-9-]{1,40})\/temporary-key$/);
   if (request.method === 'POST' && sttTempKeyMatch) {
@@ -1209,6 +1340,36 @@ async function handleApi(request, response, url) {
         providerId: typeof body?.provider === 'string' ? body.provider : '',
         modelId: typeof body?.model === 'string' ? body.model : '',
         meeting
+      });
+      sendJson(response, 200, { ...result.data, generation: result.generation });
+    } catch (error) {
+      if (error.llmCode) sendLlmError(response, error);
+      else throw error;
+    }
+    return true;
+  }
+
+  // Ask AI: answer a question about one meeting. Stateless — the client sends
+  // the meeting, prior turns and the question, and stores the answer itself.
+  if (request.method === 'POST' && url.pathname === '/api/chat') {
+    const body = await readJsonRequest(request);
+    const meeting = validateMeetingForSummary(extractMeetingPayload(body));
+    const question = typeof body?.question === 'string' ? body.question.trim() : '';
+    if (!question) {
+      sendError(response, 400, 'Question is required');
+      return true;
+    }
+    if (question.length > CHAT_QUESTION_MAX_CHARS) {
+      sendError(response, 400, `Question is too long (max ${CHAT_QUESTION_MAX_CHARS} characters)`);
+      return true;
+    }
+    try {
+      const result = await llm.chat({
+        providerId: typeof body?.provider === 'string' ? body.provider : '',
+        modelId: typeof body?.model === 'string' ? body.model : '',
+        meeting,
+        history: sanitizeChatHistory(body?.history),
+        question
       });
       sendJson(response, 200, { ...result.data, generation: result.generation });
     } catch (error) {
