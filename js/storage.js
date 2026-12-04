@@ -72,12 +72,19 @@ const Storage = {
         return {
           ...meeting,
           status: 'interrupted',
+          // Length is only written by Stop & Save; the transcript tells how long it ran.
+          duration: meeting.duration || this._durationFromTranscript(meeting),
           interruptedAt,
           updatedAt: interruptedAt,
           sonioxUsage: meeting.sonioxUsage
             ? { ...meeting.sonioxUsage, endedAt: meeting.sonioxUsage.endedAt || interruptedAt }
             : meeting.sonioxUsage
         };
+      }
+      // Meetings interrupted before this recovery existed still show 0 minutes.
+      if (meeting.status === 'interrupted' && !meeting.duration && this._durationFromTranscript(meeting) > 0) {
+        recovered = true;
+        return { ...meeting, duration: this._durationFromTranscript(meeting) };
       }
       // `processing` meetings are owned by the server job lifecycle. The server
       // marks them failed on restart (recoverInterruptedJobs). The client must
@@ -86,6 +93,16 @@ const Storage = {
     });
 
     if (recovered) this._saveMeetings(meetings);
+  },
+
+  /** Seconds up to the start of the last transcript segment (0 when there is none). */
+  _durationFromTranscript(meeting) {
+    const last = (Array.isArray(meeting.transcript) ? meeting.transcript : [])
+      .reduce((max, segment) => {
+        const time = Number(segment?.time);
+        return Number.isFinite(time) && time > max ? time : max;
+      }, 0);
+    return Math.ceil(last);
   },
 
   _readLegacyMeetings() {

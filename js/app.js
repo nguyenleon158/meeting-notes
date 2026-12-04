@@ -346,6 +346,7 @@ const App = {
   },
 
   _cleanupRecordingCallbacks() {
+    SleepWatch.stop();
     this._cancelTranscriptSave();
     Recorder.onTick = null;
     Recorder.onWaveform = null;
@@ -396,12 +397,20 @@ const App = {
     this._transcriptSavePending = false;
   },
 
-  async _saveActiveRecording(meetingId) {
+  /**
+   * Stop and save the active recording. `endedAt` (ms) ends the meeting at an
+   * earlier moment — used when the computer slept — so the time asleep is not
+   * counted and segments a live reconnect added after waking are left out.
+   */
+  async _saveActiveRecording(meetingId, { endedAt = null } = {}) {
     if (this._recordingSaveInProgress) return false;
     this._recordingSaveInProgress = true;
 
     try {
-      const duration = Recorder.getElapsedSeconds();
+      const duration = endedAt ? Recorder.getElapsedSeconds(endedAt) : Recorder.getElapsedSeconds();
+      // A segment finalized in the last heartbeat before sleep may start a
+      // moment after `endedAt`; anything after waking is minutes later.
+      const beforeEnd = segment => !endedAt || (Number(segment.time) || 0) <= duration + 5;
       // Audio is streamed to disk during recording; stop() finalizes the file
       // and returns { ok, size } instead of an in-memory blob.
       const audioResult = await Recorder.stop();
@@ -417,14 +426,14 @@ const App = {
         }
       }
 
-      meeting.transcript = [...this._transcriptSegments];
-      meeting.translations = [...this._translationSegments];
+      meeting.transcript = this._transcriptSegments.filter(beforeEnd);
+      meeting.translations = this._translationSegments.filter(beforeEnd);
       meeting.duration = duration;
       meeting.status = 'completed';
       if (meeting.sonioxUsage?.startedAt) {
         meeting.sonioxUsage = {
           ...meeting.sonioxUsage,
-          endedAt: new Date().toISOString(),
+          endedAt: new Date(endedAt || Date.now()).toISOString(),
           billableDurationSeconds: duration,
           estimatedCostUsd: this._estimateSonioxCost(duration, meeting.sonioxUsage.pricingUsdPerHour ?? this.SONIOX_REALTIME_USD_PER_HOUR)
         };
@@ -441,6 +450,32 @@ const App = {
     } finally {
       this._recordingSaveInProgress = false;
     }
+  },
+
+  // The computer slept mid-recording (lid closed without Stop & Save). Save the
+  // meeting as it was when it fell asleep and say so, since the user may only
+  // look at this tab much later.
+  async _saveAfterSleep(meetingId, sleptAt, wokeAt) {
+    if (this._activeRecordingMeetingId !== meetingId) return;
+    this._logClientEvent('info', 'recording_saved_after_sleep', 'The computer slept during a recording; saved it', {
+      meetingId,
+      sleptSeconds: Math.round((wokeAt - sleptAt) / 1000)
+    });
+    const saved = await this._saveActiveRecording(meetingId, { endedAt: sleptAt });
+    if (!saved) return; // the error toast is shown and Stop & Save still works
+
+    this.navigate(`meeting/${meetingId}`, { force: true });
+    const when = new Date(sleptAt).toLocaleString([], { dateStyle: 'medium', timeStyle: 'short' });
+    this.showModal(`
+      <div class="modal-header">
+        <h3>Recording saved while the computer slept</h3>
+        <button class="btn btn-ghost btn-icon" onclick="App.closeModal()">✕</button>
+      </div>
+      <p class="text-sm text-secondary">This meeting was still recording when the computer went to sleep (${Utils.escapeHtml(when)}). MeetNote stopped it and saved everything up to that moment. The time asleep is not counted in its length.</p>
+      <div class="modal-footer">
+        <button class="btn btn-primary" onclick="App.closeModal()">OK</button>
+      </div>
+    `);
   },
 
   async _discardActiveRecording(meetingId) {
@@ -1412,6 +1447,9 @@ const App = {
         isRecordingActive = true;
         isRecordingStarting = false;
         this._activeRecordingMeetingId = meetingId;
+        // Closing the lid without Stop & Save: save on wake instead of
+        // recording on, wherever the computer is opened next.
+        SleepWatch.start(({ sleptAt, wokeAt }) => this._saveAfterSleep(meetingId, sleptAt, wokeAt));
         toggleBtn.classList.add('recording');
         toggleBtn.title = 'Recording...';
         pauseBtn.style.display = 'flex';

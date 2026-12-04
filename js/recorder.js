@@ -338,14 +338,14 @@ const Recorder = {
     return this.isRecording ? this._recordingStream : null;
   },
 
-  getElapsedSeconds() {
-    return Math.floor(this.getElapsedMs() / 1000);
+  getElapsedSeconds(at = Date.now()) {
+    return Math.floor(this.getElapsedMs(at) / 1000);
   },
 
-  /** Recorded (unpaused) time in milliseconds. */
-  getElapsedMs() {
+  /** Recorded (unpaused) time in milliseconds, measured up to `at`. */
+  getElapsedMs(at = Date.now()) {
     if (!this.startTime) return 0;
-    const now = this.isPaused && this.pauseStart ? this.pauseStart : Date.now();
+    const now = this.isPaused && this.pauseStart ? this.pauseStart : at;
     return Math.max(0, now - this.startTime - this.pausedDuration);
   },
 

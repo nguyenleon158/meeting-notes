@@ -13,6 +13,7 @@ turns transcripts into summaries, decisions, and action items.
 - AI summaries and title suggestions through Codex, DeepSeek, Google Gemini, or Anthropic Claude
 - Ask AI: a per-meeting chat that answers free-form questions from the transcript (decisions and owners, figures, an email draft…), saved with the meeting
 - Local meeting library with search, backup, export, and multi-select deletion
+- A recording left running when the computer sleeps (lid closed) is saved automatically on wake, ending at the moment of sleep; interrupted meetings keep their length from the transcript
 - Rotating diagnostic logs and downloadable JSON bug reports
 - Provider keys protected by macOS Keychain or Windows DPAPI
 

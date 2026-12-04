@@ -253,6 +253,8 @@ Khi trình duyệt hỏi quyền:
 
 Khi kết thúc, chọn **Stop Recording** và chờ app lưu audio/transcript.
 
+**Quên bấm Stop mà gập máy?** Nếu máy ngủ (gập nắp) khi đang ghi, lúc mở máy lại MeetNote tắt mic ngay và tự lưu cuộc họp đến đúng thời điểm máy ngủ: thời gian ngủ không bị tính vào thời lượng, những gì nói sau khi mở máy không vào transcript, và app hiện thông báo đã tự lưu. Nếu app bị tắt hoặc máy hết pin khi đang ghi, cuộc họp được đánh dấu **Interrupted** khi mở lại app; transcript và audio đã ghi vẫn còn, thời lượng được tính theo đoạn transcript cuối cùng.
+
 ### Phụ đề dịch trên màn chiếu (khi chiếu slide)
 
 Trên màn hình ghi âm, hàng **Captions on screen**:
