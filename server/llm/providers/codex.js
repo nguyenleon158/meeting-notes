@@ -6,7 +6,7 @@
    prompt building and long-transcript orchestration.
    ============================================ */
 
-const { LLM_ERROR, llmError, normalizeSummary, normalizeTitle } = require('../contracts');
+const { LLM_ERROR, llmError, normalizeSummary, normalizeTitle, normalizeChat } = require('../contracts');
 
 // Codex resolves its own model from the signed-in account. contextWindow 0
 // means "let Codex handle length" — the service skips chunking for it.
@@ -32,10 +32,11 @@ function codexArgs(schemaFile) {
  * @param {Function} deps.resolveCodexBinary returns the codex executable path
  * @param {string} deps.summarySchemaFile absolute path to summary JSON schema
  * @param {string} deps.titleSchemaFile absolute path to title JSON schema
+ * @param {string} deps.chatSchemaFile absolute path to chat-answer JSON schema
  * @param {number} deps.timeoutMs per-invocation timeout
  */
 function createCodexAdapter(deps) {
-  const { runProcess, resolveCodexBinary, summarySchemaFile, titleSchemaFile, timeoutMs } = deps;
+  const { runProcess, resolveCodexBinary, summarySchemaFile, titleSchemaFile, chatSchemaFile, timeoutMs } = deps;
   const id = 'codex';
 
   async function runCodex(prompt, schemaFile) {
@@ -115,6 +116,8 @@ function createCodexAdapter(deps) {
     summarize: ({ prompt }) => runStructured(prompt, summarySchemaFile, normalizeSummary)
       .then(data => ({ data, usage: {}, model: 'default' })),
     title: ({ prompt }) => runStructured(prompt, titleSchemaFile, normalizeTitle)
+      .then(data => ({ data, usage: {}, model: 'default' })),
+    chat: ({ prompt }) => runStructured(prompt, chatSchemaFile, normalizeChat)
       .then(data => ({ data, usage: {}, model: 'default' }))
   };
 }

@@ -1056,3 +1056,86 @@ textarea.input {
 .skeleton-circle {
   border-radius: 50%;
 }
+
+/* ── Ask AI (meeting chat) ── */
+.chat-thread {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-3);
+  min-height: 160px;
+  max-height: 55vh;
+  overflow-y: auto;
+  margin-bottom: var(--space-3);
+}
+
+.chat-empty {
+  margin: auto 0;
+  max-width: 65ch;
+  text-wrap: pretty;
+}
+
+.chat-msg {
+  display: flex;
+  flex-direction: column;
+  max-width: min(85%, 68ch);
+}
+
+.chat-msg-user {
+  align-self: flex-end;
+  align-items: flex-end;
+}
+
+.chat-msg-assistant {
+  align-self: flex-start;
+}
+
+.chat-bubble {
+  padding: var(--space-2) var(--space-3);
+  border-radius: var(--radius-lg);
+  font-size: var(--text-base);
+  line-height: var(--leading-relaxed);
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  text-wrap: pretty;
+}
+
+.chat-msg-user .chat-bubble {
+  background: var(--accent-primary-muted);
+  border: 1px solid var(--border-accent);
+  color: var(--text-primary);
+}
+
+.chat-msg-assistant .chat-bubble {
+  background: var(--bg-tertiary);
+  border: 1px solid var(--border-subtle);
+  color: var(--text-primary);
+}
+
+.chat-msg-error .chat-bubble {
+  color: var(--danger, #e5484d);
+}
+
+.chat-pending .chat-bubble {
+  display: flex;
+  align-items: center;
+  gap: var(--space-2);
+  color: var(--text-secondary);
+}
+
+.chat-meta {
+  margin-top: var(--space-1);
+  font-size: var(--text-xs);
+  color: var(--text-tertiary);
+}
+
+.chat-composer {
+  display: flex;
+  gap: var(--space-2);
+  align-items: flex-end;
+}
+
+.chat-composer textarea {
+  flex: 1;
+  min-height: 44px;
+  resize: vertical;
+}

@@ -5,7 +5,7 @@
    in the URL/query string. Endpoint host is constant.
    ============================================ */
 
-const { LLM_ERROR, llmError, normalizeSummary, normalizeTitle, withRepair } = require('../contracts');
+const { LLM_ERROR, llmError, normalizeSummary, normalizeTitle, normalizeChat, withRepair } = require('../contracts');
 const { SYSTEM_INSTRUCTION } = require('../prompts');
 const { postJson, httpErrorFor } = require('./api-helpers');
 
@@ -48,6 +48,12 @@ const TITLE_SCHEMA = {
   type: 'OBJECT',
   properties: { title: { type: 'STRING' } },
   required: ['title']
+};
+
+const CHAT_SCHEMA = {
+  type: 'OBJECT',
+  properties: { answer: { type: 'STRING' } },
+  required: ['answer']
 };
 
 /**
@@ -151,7 +157,8 @@ function createGeminiAdapter(deps) {
     getModelSpec,
     testConnection,
     summarize: ({ prompt, model }) => run({ prompt, model, normalize: normalizeSummary, responseSchema: SUMMARY_SCHEMA }),
-    title: ({ prompt, model }) => run({ prompt, model, normalize: normalizeTitle, responseSchema: TITLE_SCHEMA })
+    title: ({ prompt, model }) => run({ prompt, model, normalize: normalizeTitle, responseSchema: TITLE_SCHEMA }),
+    chat: ({ prompt, model }) => run({ prompt, model, normalize: normalizeChat, responseSchema: CHAT_SCHEMA })
   };
 }
 

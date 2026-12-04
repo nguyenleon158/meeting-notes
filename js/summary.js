@@ -71,6 +71,29 @@ const Summary = {
     };
   },
 
+  // Ask AI: a free-form question about the meeting. `history` holds the prior
+  // turns ({ role, content }) so follow-ups like "shorten that" keep context.
+  // The server decides how many turns reach the model; sending only the recent
+  // ones keeps a very long conversation from bloating every request.
+  async ask(meeting, history, question, options = {}) {
+    const response = await fetch('/api/chat', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        ...this._payload(meeting, options),
+        history: (history || []).slice(-40).map(turn => ({ role: turn.role, content: turn.content })),
+        question
+      })
+    });
+    const content = await response.json().catch(() => ({}));
+    if (!response.ok) {
+      throw new Error(this._errorMessage(content, 'Could not get an answer.'));
+    }
+    const answer = String(content.answer || '').trim();
+    if (!answer) throw new Error('The provider returned an empty answer.');
+    return { answer, generation: content.generation || null };
+  },
+
   format(content) {
     const sections = [String(content.summary || '').trim()];
     this._appendList(sections, 'Key points', content.keyPoints);

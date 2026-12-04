@@ -30,6 +30,8 @@ const BUG_REPORTS_DIR = path.join(STORAGE_DIR, 'bug-reports');
 const APP_VERSION = require('./package.json').version;
 const SUMMARY_SCHEMA_FILE = path.join(ROOT_DIR, 'schemas', 'meeting-summary.schema.json');
 const TITLE_SCHEMA_FILE = path.join(ROOT_DIR, 'schemas', 'meeting-title.schema.json');
+const CHAT_SCHEMA_FILE = path.join(ROOT_DIR, 'schemas', 'meeting-chat.schema.json');
+const CHAT_QUESTION_MAX_CHARS = 4000;
 const MAX_JSON_BYTES = 20 * 1024 * 1024;
 const MAX_AUDIO_BYTES = 2 * 1024 * 1024 * 1024;
 const MAX_CODEX_OUTPUT_BYTES = 4 * 1024 * 1024;
@@ -994,6 +996,7 @@ const llm = createLlmService({
   resolveCodexBinary,
   summarySchemaFile: SUMMARY_SCHEMA_FILE,
   titleSchemaFile: TITLE_SCHEMA_FILE,
+  chatSchemaFile: CHAT_SCHEMA_FILE,
   apiTimeoutMs: LLM_API_TIMEOUT_MS,
   codexTimeoutMs: CODEX_TIMEOUT_MS,
   secretStore: {
@@ -1007,6 +1010,16 @@ const llm = createLlmService({
 // Pull the meeting payload from either { meeting } or a legacy flat body.
 function extractMeetingPayload(body) {
   return body && typeof body.meeting === 'object' && body.meeting ? body.meeting : body;
+}
+
+// Prior Ask-AI turns sent with a question: role + text only. The prompt
+// builder keeps the most recent turns; this just bounds the payload.
+function sanitizeChatHistory(value) {
+  if (!Array.isArray(value)) return [];
+  return value.slice(-100)
+    .filter(turn => turn && (turn.role === 'user' || turn.role === 'assistant') && typeof turn.content === 'string')
+    .map(turn => ({ role: turn.role, content: turn.content.slice(0, 20000) }))
+    .filter(turn => turn.content.trim());
 }
 
 // Normalize a typed LLM error into the standard error envelope.
@@ -1327,6 +1340,36 @@ async function handleApi(request, response, url) {
         providerId: typeof body?.provider === 'string' ? body.provider : '',
         modelId: typeof body?.model === 'string' ? body.model : '',
         meeting
+      });
+      sendJson(response, 200, { ...result.data, generation: result.generation });
+    } catch (error) {
+      if (error.llmCode) sendLlmError(response, error);
+      else throw error;
+    }
+    return true;
+  }
+
+  // Ask AI: answer a question about one meeting. Stateless — the client sends
+  // the meeting, prior turns and the question, and stores the answer itself.
+  if (request.method === 'POST' && url.pathname === '/api/chat') {
+    const body = await readJsonRequest(request);
+    const meeting = validateMeetingForSummary(extractMeetingPayload(body));
+    const question = typeof body?.question === 'string' ? body.question.trim() : '';
+    if (!question) {
+      sendError(response, 400, 'Question is required');
+      return true;
+    }
+    if (question.length > CHAT_QUESTION_MAX_CHARS) {
+      sendError(response, 400, `Question is too long (max ${CHAT_QUESTION_MAX_CHARS} characters)`);
+      return true;
+    }
+    try {
+      const result = await llm.chat({
+        providerId: typeof body?.provider === 'string' ? body.provider : '',
+        modelId: typeof body?.model === 'string' ? body.model : '',
+        meeting,
+        history: sanitizeChatHistory(body?.history),
+        question
       });
       sendJson(response, 200, { ...result.data, generation: result.generation });
     } catch (error) {

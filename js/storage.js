@@ -439,6 +439,20 @@ const Storage = {
         ? meeting.summaryGeneration
         : null,
       actionItems,
+      // Ask-AI conversation about this meeting; travels with backups.
+      chat: Array.isArray(meeting.chat)
+        ? meeting.chat.slice(0, 2000)
+            .filter(turn => turn && (turn.role === 'user' || turn.role === 'assistant'))
+            .map(turn => ({
+              id: string(turn.id, Utils.uuid(), 128),
+              role: turn.role,
+              content: string(turn.content, '', 20000),
+              provider: string(turn.provider, '', 40),
+              model: string(turn.model, '', 100),
+              createdAt: string(turn.createdAt, new Date().toISOString(), 64)
+            }))
+            .filter(turn => turn.content)
+        : [],
       notes: string(meeting.notes, '', 200000),
       audioId: null,
       audioBlob: null,

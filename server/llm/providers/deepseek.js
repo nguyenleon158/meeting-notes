@@ -5,7 +5,7 @@
    base URL) to avoid SSRF.
    ============================================ */
 
-const { LLM_ERROR, llmError, normalizeSummary, normalizeTitle, withRepair } = require('../contracts');
+const { LLM_ERROR, llmError, normalizeSummary, normalizeTitle, normalizeChat, withRepair } = require('../contracts');
 const { SYSTEM_INSTRUCTION } = require('../prompts');
 const { postJson, httpErrorFor } = require('./api-helpers');
 
@@ -117,7 +117,8 @@ function createDeepSeekAdapter(deps) {
     getModelSpec,
     testConnection,
     summarize: ({ prompt, model }) => run({ prompt, model, normalize: normalizeSummary }),
-    title: ({ prompt, model }) => run({ prompt, model, normalize: normalizeTitle })
+    title: ({ prompt, model }) => run({ prompt, model, normalize: normalizeTitle }),
+    chat: ({ prompt, model }) => run({ prompt, model, normalize: normalizeChat })
   };
 }
 

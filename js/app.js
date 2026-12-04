@@ -1619,6 +1619,10 @@ const App = {
             <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><polygon points="12 2 15.09 8.26 22 9.27 17 14.14 18.18 21.02 12 17.77 5.82 21.02 7 14.14 2 9.27 8.91 8.26 12 2"/></svg>
             Summary
           </button>
+          <button class="tab" data-tab="chat">
+            <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M21 11.5a8.38 8.38 0 0 1-.9 3.8 8.5 8.5 0 0 1-7.6 4.7 8.38 8.38 0 0 1-3.8-.9L3 21l1.9-5.7a8.38 8.38 0 0 1-.9-3.8 8.5 8.5 0 0 1 4.7-7.6 8.38 8.38 0 0 1 3.8-.9h.5a8.48 8.48 0 0 1 8 8v.5z"/></svg>
+            Ask AI
+          </button>
           ${meeting.translationLanguage ? `
             <button class="tab" data-tab="translation">
               <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M5 8l6 6"/><path d="M4 14l6-6 2-3"/><path d="M2 5h12"/><path d="M7 2h1"/><path d="M22 22l-5-10-5 10"/><path d="M14 18h6"/></svg>
@@ -1674,6 +1678,25 @@ const App = {
             </div>
           </div>
 
+          <div class="tab-content" id="tab-chat">
+            <div class="flex justify-between items-center" style="margin-bottom: var(--space-4); gap: var(--space-2); flex-wrap: wrap;">
+              <span class="text-sm text-secondary">Ask for exactly what you need — answers come only from this meeting's transcript</span>
+              <div class="flex gap-2" style="align-items:center;">
+                <select class="input input-sm" id="chat-provider" style="width: auto;" title="AI provider for answers">
+                  ${this._summaryProviderOptions()}
+                </select>
+                <button class="btn btn-ghost btn-sm" id="chat-clear" ${(meeting.chat || []).length ? '' : 'disabled'}>Clear</button>
+              </div>
+            </div>
+            <div class="card chat-thread" id="chat-messages" aria-live="polite">
+              ${this._renderChatMessages(meeting)}
+            </div>
+            <form class="chat-composer" id="chat-form">
+              <textarea class="input" id="chat-input" rows="2" maxlength="4000" placeholder="e.g. List every decision and who owns it (Enter to send, Shift+Enter for a new line)" ${(meeting.transcript || []).length ? '' : 'disabled'}></textarea>
+              <button type="submit" class="btn btn-primary btn-sm" id="chat-send" ${(meeting.transcript || []).length ? '' : 'disabled'}>Send</button>
+            </form>
+          </div>
+
           ${meeting.translationLanguage ? `
             <div class="tab-content" id="tab-translation">
               <div class="flex justify-between items-center" style="margin-bottom: var(--space-4);">
@@ -1714,6 +1737,25 @@ const App = {
     return this._LLM_PROVIDER_NAMES[id] || id || 'the selected provider';
   },
 
+  // Ask AI thread: stored turns, or a hint when there is nothing yet.
+  _renderChatMessages(meeting) {
+    const turns = meeting.chat || [];
+    if (turns.length) return turns.map(turn => this._chatBubbleHtml(turn)).join('');
+    const hint = (meeting.transcript || []).length
+      ? 'No questions yet. Ask for the decisions and their owners, the figures that were mentioned, a follow-up email draft — anything from this meeting.'
+      : 'This meeting has no transcript yet, so there is nothing to ask about.';
+    return `<p class="chat-empty text-sm text-tertiary">${hint}</p>`;
+  },
+
+  // One bubble per turn. Text is always escaped and shown as plain text.
+  _chatBubbleHtml(turn, extraClass = '') {
+    const role = turn.role === 'assistant' ? 'assistant' : 'user';
+    const source = role === 'assistant' && turn.provider
+      ? `<div class="chat-meta">${Utils.escapeHtml(this._llmProviderName(turn.provider))}${turn.model && turn.model !== 'default' ? ` · ${Utils.escapeHtml(turn.model)}` : ''}</div>`
+      : '';
+    return `<div class="chat-msg chat-msg-${role} ${extraClass}"><div class="chat-bubble">${Utils.escapeHtml(turn.content)}</div>${source}</div>`;
+  },
+
   // "Translate To" options: two-way pairs first, then single target languages.
   _translationTargetOptions(selected) {
     const option = (value, name) =>
@@ -1751,6 +1793,102 @@ const App = {
     if (gen.model && gen.model !== 'default') parts.push(gen.model);
     if (when) parts.push(when);
     return Utils.escapeHtml(parts.join(' · '));
+  },
+
+  // Ask AI tab. A turn is stored only once its answer arrives, so the saved
+  // history is always complete question/answer pairs; a failed question is
+  // shown with its error and handed back to the input for a retry.
+  _bindMeetingChat(meetingId) {
+    const form = document.getElementById('chat-form');
+    const input = document.getElementById('chat-input');
+    const thread = document.getElementById('chat-messages');
+    const sendButton = document.getElementById('chat-send');
+    const clearButton = document.getElementById('chat-clear');
+    if (!form || !input || !thread) return;
+
+    const scrollToEnd = () => { thread.scrollTop = thread.scrollHeight; };
+    document.querySelector('.tab[data-tab="chat"]')?.addEventListener('click', () => {
+      scrollToEnd();
+      if (!input.disabled) input.focus();
+    });
+
+    input.addEventListener('keydown', event => {
+      if (event.key === 'Enter' && !event.shiftKey && !event.isComposing) {
+        event.preventDefault();
+        form.requestSubmit();
+      }
+    });
+
+    form.addEventListener('submit', async event => {
+      event.preventDefault();
+      const question = input.value.trim();
+      const current = Storage.getMeeting(meetingId);
+      if (!question || form.dataset.busy || !current) return;
+
+      form.dataset.busy = '1';
+      sendButton.disabled = true;
+      input.value = '';
+      thread.querySelectorAll('.chat-empty, .chat-transient').forEach(el => el.remove());
+      thread.insertAdjacentHTML('beforeend', this._chatBubbleHtml({ role: 'user', content: question }, 'chat-transient'));
+      thread.insertAdjacentHTML('beforeend', '<div class="chat-msg chat-msg-assistant chat-pending"><div class="chat-bubble"><span class="spinner"></span> Thinking…</div></div>');
+      scrollToEnd();
+
+      try {
+        const provider = document.getElementById('chat-provider')?.value || '';
+        const { answer, generation } = await Summary.ask(current, current.chat || [], question, { provider });
+        const now = new Date().toISOString();
+        const questionTurn = { id: Utils.uuid(), role: 'user', content: question, createdAt: now };
+        const answerTurn = {
+          id: Utils.uuid(), role: 'assistant', content: answer,
+          provider: generation?.provider || '', model: generation?.model || '', createdAt: now
+        };
+        const latest = Storage.getMeeting(meetingId);
+        if (latest) {
+          latest.chat = [...(latest.chat || []), questionTurn, answerTurn];
+          Storage.saveMeeting(latest);
+        }
+        thread.querySelector('.chat-pending')?.remove();
+        thread.querySelector('.chat-transient')?.classList.remove('chat-transient');
+        thread.insertAdjacentHTML('beforeend', this._chatBubbleHtml(answerTurn));
+        if (clearButton) clearButton.disabled = false;
+      } catch (error) {
+        thread.querySelector('.chat-pending')?.remove();
+        const message = error.message || 'Could not get an answer.';
+        thread.insertAdjacentHTML('beforeend', `<div class="chat-msg chat-msg-assistant chat-msg-error chat-transient"><div class="chat-bubble">${Utils.escapeHtml(message)}</div></div>`);
+        input.value = question;
+        this.toast(message, 'error');
+      } finally {
+        delete form.dataset.busy;
+        sendButton.disabled = false;
+        input.focus();
+        scrollToEnd();
+      }
+    });
+
+    clearButton?.addEventListener('click', () => {
+      this.showModal(`
+        <div class="modal-header">
+          <h3>Clear Ask AI conversation?</h3>
+          <button class="btn btn-ghost btn-icon" onclick="App.closeModal()">✕</button>
+        </div>
+        <p class="text-sm text-secondary">This deletes every question and answer saved for this meeting. The transcript and summary stay as they are.</p>
+        <div class="modal-footer">
+          <button class="btn btn-secondary" onclick="App.closeModal()">Cancel</button>
+          <button class="btn btn-danger" id="confirm-clear-chat">Clear</button>
+        </div>
+      `);
+      document.getElementById('confirm-clear-chat').addEventListener('click', () => {
+        const current = Storage.getMeeting(meetingId);
+        if (current) {
+          current.chat = [];
+          Storage.saveMeeting(current);
+          thread.innerHTML = this._renderChatMessages(current);
+        }
+        clearButton.disabled = true;
+        this.closeModal();
+        this.toast('Conversation cleared', 'info');
+      });
+    });
   },
 
   _bindMeetingDetail(meetingId) {
@@ -1834,6 +1972,8 @@ const App = {
       btn.disabled = false;
       btn.innerHTML = `<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><polygon points="13 2 3 14 12 14 11 22 21 10 12 10 13 2"/></svg> Regenerate`;
     });
+
+    this._bindMeetingChat(meetingId);
 
     // Action items - toggle
     document.querySelectorAll('.checkbox[data-action-id]').forEach(el => {

@@ -8,8 +8,8 @@
 
 const { LLM_ERROR, llmError, tagProvider, withRetry } = require('./contracts');
 const {
-  PROMPT_VERSION, languageName,
-  buildSummaryPrompt, buildTitlePrompt, buildChunkPrompt, buildSynthesisPrompt
+  PROMPT_VERSION, CHAT_PROMPT_VERSION, languageName,
+  buildSummaryPrompt, buildTitlePrompt, buildChatPrompt, buildChunkPrompt, buildSynthesisPrompt
 } = require('./prompts');
 const { estimateTokens, inputBudget, chunkTranscript } = require('./transcript-budget');
 const { createCodexAdapter } = require('./providers/codex');
@@ -37,6 +37,7 @@ const CHUNK_SCAFFOLD_TOKENS = 2000; // reserve for chunk prompt template + outpu
  * @param {Function} deps.resolveCodexBinary
  * @param {string} deps.summarySchemaFile
  * @param {string} deps.titleSchemaFile
+ * @param {string} deps.chatSchemaFile
  * @param {number} deps.apiTimeoutMs
  * @param {number} deps.codexTimeoutMs
  * @param {{read:Function, write:Function, remove:Function}} deps.secretStore Keychain access
@@ -44,7 +45,7 @@ const CHUNK_SCAFFOLD_TOKENS = 2000; // reserve for chunk prompt template + outpu
  */
 function createLlmService(deps) {
   const {
-    runProcess, resolveCodexBinary, summarySchemaFile, titleSchemaFile,
+    runProcess, resolveCodexBinary, summarySchemaFile, titleSchemaFile, chatSchemaFile,
     apiTimeoutMs, codexTimeoutMs, secretStore, getSettings
   } = deps;
 
@@ -58,7 +59,7 @@ function createLlmService(deps) {
   };
 
   const adapters = {
-    codex: createCodexAdapter({ runProcess, resolveCodexBinary, summarySchemaFile, titleSchemaFile, timeoutMs: codexTimeoutMs }),
+    codex: createCodexAdapter({ runProcess, resolveCodexBinary, summarySchemaFile, titleSchemaFile, chatSchemaFile, timeoutMs: codexTimeoutMs }),
     deepseek: createDeepSeekAdapter({ getKey: makeGetKey('deepseek'), timeoutMs: apiTimeoutMs }),
     gemini: createGeminiAdapter({ getKey: makeGetKey('gemini'), timeoutMs: apiTimeoutMs }),
     anthropic: createAnthropicAdapter({ getKey: makeGetKey('anthropic'), timeoutMs: apiTimeoutMs })
@@ -108,11 +109,11 @@ function createLlmService(deps) {
     return candidate && adapters[candidate] ? candidate : DEFAULT_PROVIDER;
   }
 
-  function buildGeneration(providerId, model, usage) {
+  function buildGeneration(providerId, model, usage, promptVersion = PROMPT_VERSION) {
     return {
       provider: providerId,
       model,
-      promptVersion: PROMPT_VERSION,
+      promptVersion,
       generatedAt: new Date().toISOString(),
       inputTokens: Number(usage?.inputTokens) || 0,
       outputTokens: Number(usage?.outputTokens) || 0,
@@ -193,6 +194,21 @@ function createLlmService(deps) {
     return { data: result.data, generation: buildGeneration(adapter.id, model, result.usage) };
   }
 
+  // Answer a free-form question about one meeting. Single pass: the whole
+  // transcript must fit the model, otherwise fail clearly rather than answer
+  // from a silently truncated meeting.
+  async function chat({ providerId, modelId, meeting, history, question }) {
+    const { adapter, model } = await selection({ providerId, modelId });
+    const prompt = buildChatPrompt(meeting, history, question);
+    const budget = inputBudget(adapter.getModelSpec(model).contextWindow);
+    if (budget && estimateTokens(prompt) > budget) {
+      throw llmError(LLM_ERROR.CONTEXT_TOO_LARGE, 'This meeting is too long to chat about with the selected model. Choose a model with a larger context window.', { provider: adapter.id });
+    }
+    const result = await enqueue(adapter.id, () =>
+      callAdapter(adapter, () => adapter.chat({ prompt, model })).catch(error => { throw tagProvider(error, adapter.id); }));
+    return { data: result.data, generation: buildGeneration(adapter.id, model, result.usage, CHAT_PROMPT_VERSION) };
+  }
+
   // Safe metadata for GET /api/llm/providers — never returns secrets.
   async function listProviders() {
     const settings = await getSettings();
@@ -256,6 +272,7 @@ function createLlmService(deps) {
     listProviders,
     generateSummary,
     suggestTitle,
+    chat,
     saveKey,
     removeKey,
     testConnection

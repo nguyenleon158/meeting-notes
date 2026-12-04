@@ -10,7 +10,8 @@ MeetNote AI hỗ trợ:
 - Chuyển giọng nói thành văn bản theo thời gian thực.
 - Tải file ghi âm có sẵn để tạo transcript.
 - Dịch trực tiếp nội dung cuộc họp khi dùng Soniox.
-- Tạo tóm tắt, quyết định và action items bằng Codex, DeepSeek hoặc Gemini.
+- Tạo tóm tắt, quyết định và action items bằng Codex, DeepSeek, Gemini hoặc Anthropic Claude.
+- Hỏi AI về từng cuộc họp (tab **Ask AI**) để lấy đúng ý mình cần; hội thoại được lưu theo cuộc họp.
 - Sửa transcript, ghi chú, tìm kiếm và xuất từng cuộc họp ra Markdown.
 - Sao lưu và khôi phục dữ liệu bằng file JSON.
 
@@ -225,7 +226,7 @@ Codex dùng phiên đăng nhập ChatGPT đã lưu trên máy. Bạn không cầ
 
 ### Không muốn cài Codex CLI?
 
-Có thể chọn **DeepSeek** hoặc **Google Gemini** trong **Meeting Notes AI**, nhập API key tương ứng, chọn **Save Key**, rồi **Test Connection**.
+Có thể chọn **DeepSeek**, **Google Gemini** hoặc **Anthropic Claude** trong **Meeting Notes AI**, nhập API key tương ứng, chọn **Save Key**, rồi **Test Connection**. API key của Anthropic lấy tại console.anthropic.com (tài khoản cần có credit).
 
 ## 6. Ghi một cuộc họp mới
 
@@ -282,6 +283,7 @@ Mở cuộc họp trong **All Meetings**. Các tab chính gồm:
 
 - **Transcript**: xem, sửa trực tiếp từng đoạn và copy toàn bộ nội dung.
 - **Summary**: chọn ngôn ngữ/provider rồi chọn **Generate Summary**.
+- **Ask AI**: gõ câu hỏi về cuộc họp và nhấn Enter (Shift+Enter để xuống dòng). Ví dụ: "Liệt kê các quyết định và người phụ trách", "Có những con số nào được nhắc tới?", "Viết email follow-up ngắn gửi cả nhóm". AI chỉ trả lời dựa trên transcript của cuộc họp, nhớ các câu hỏi trước nên có thể hỏi tiếp ("rút gọn lại", "dịch sang tiếng Anh"). Hội thoại được lưu theo cuộc họp; chọn **Clear** để xóa. Nếu câu hỏi bị lỗi (ví dụ chưa có API key), câu hỏi được trả lại ô nhập để thử lại.
 - **Translation**: xem bản dịch nếu cuộc họp có bật dịch.
 - **Actions**: xem action items AI trích xuất, thêm thủ công, đánh dấu hoàn thành hoặc xóa.
 - **Notes**: nhập ghi chú riêng và chọn **Save Notes**.
@@ -307,7 +309,7 @@ Bug report chỉ chứa mô tả do người dùng nhập, phiên bản app, th�
 
 Vào **Settings → Data Management**:
 
-- **Export Backup**: xuất metadata, transcript, summary, notes, action items và settings không chứa secret.
+- **Export Backup**: xuất metadata, transcript, summary, notes, action items, hội thoại Ask AI và settings không chứa secret.
 - **Import Backup**: khôi phục từ file JSON đã xuất.
 - **Clear All Data**: xóa dữ liệu trong app; cần kiểm tra kỹ trước khi xác nhận.
 
@@ -336,7 +338,7 @@ Muốn backup đầy đủ cả audio trên Mac, hãy thoát MeetNote rồi sao 
 ### Dữ liệu nào đi ra Internet?
 
 - Audio được gửi tới provider speech-to-text đã chọn để tạo transcript.
-- Transcript được gửi tới Codex, DeepSeek hoặc Gemini khi bạn yêu cầu tạo summary/title.
+- Transcript được gửi tới Codex, DeepSeek, Gemini hoặc Anthropic Claude khi bạn yêu cầu tạo summary/title, hoặc khi hỏi trong tab Ask AI (kèm câu hỏi và các câu hỏi/trả lời trước đó của cuộc họp).
 - Dữ liệu cuộc họp, audio và transcript vẫn được lưu cục bộ trong thư mục MeetNote trên máy.
 
 Không nên dùng dữ liệu nhạy cảm nếu chính sách công ty không cho phép gửi nội dung tới các dịch vụ AI bên ngoài.
