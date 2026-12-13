@@ -122,6 +122,8 @@ const CaptionFeed = {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify(body || {})
-    }).catch(() => { /* the caption screen is optional; recording goes on */ });
+    })
+      .then(response => response.text()) // an unread reply stays in memory for the whole recording
+      .catch(() => { /* the caption screen is optional; recording goes on */ });
   }
 };

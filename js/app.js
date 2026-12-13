@@ -96,7 +96,7 @@ const App = {
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ level, event, message, context }),
       keepalive: true
-    }).catch(() => {});
+    }).then(response => response.text()).catch(() => {});
   },
 
   _applyTheme(preference) {
