@@ -339,32 +339,10 @@ async function syncMeetingArtifacts(previousMeetings, meetings) {
 
   for (const meeting of meetings) {
     if (!meeting || typeof meeting.id !== 'string' || !meeting.id) continue;
-    const artifactName = `${audioKey(meeting.id)}.json`;
-    activeArtifactNames.add(artifactName);
+    activeArtifactNames.add(`${audioKey(meeting.id)}.json`);
     const previous = previousById.get(meeting.id);
     if (previous?.updatedAt === meeting.updatedAt) continue;
-
-    writes.push(atomicWriteJson(artifactPath(TRANSCRIPTS_DIR, meeting.id), {
-      meetingId: meeting.id,
-      title: meeting.title || 'Untitled Meeting',
-      language: meeting.language || '',
-      translationLanguage: meeting.translationLanguage || '',
-      updatedAt: meeting.updatedAt || new Date().toISOString(),
-      transcript: Array.isArray(meeting.transcript) ? meeting.transcript : [],
-      translations: Array.isArray(meeting.translations) ? meeting.translations : [],
-      sonioxUsage: meeting.sonioxUsage || null
-    }));
-
-    if (meeting.summary || meeting.summaryDetails) {
-      writes.push(atomicWriteJson(artifactPath(SUMMARIES_DIR, meeting.id), {
-        meetingId: meeting.id,
-        title: meeting.title || 'Untitled Meeting',
-        updatedAt: meeting.updatedAt || new Date().toISOString(),
-        summary: meeting.summary || '',
-        details: meeting.summaryDetails || null,
-        actionItems: Array.isArray(meeting.actionItems) ? meeting.actionItems : []
-      }));
-    }
+    writes.push(...meetingArtifactWrites(meeting));
   }
 
   await Promise.all(writes);
@@ -372,6 +350,55 @@ async function syncMeetingArtifacts(previousMeetings, meetings) {
     removeStaleArtifacts(TRANSCRIPTS_DIR, activeArtifactNames),
     removeStaleArtifacts(SUMMARIES_DIR, activeArtifactNames)
   ]);
+}
+
+/** Transcript and summary files mirrored from one meeting record. */
+function meetingArtifactWrites(meeting) {
+  const writes = [];
+  writes.push(atomicWriteJson(artifactPath(TRANSCRIPTS_DIR, meeting.id), {
+    meetingId: meeting.id,
+    title: meeting.title || 'Untitled Meeting',
+    language: meeting.language || '',
+    translationLanguage: meeting.translationLanguage || '',
+    updatedAt: meeting.updatedAt || new Date().toISOString(),
+    transcript: Array.isArray(meeting.transcript) ? meeting.transcript : [],
+    translations: Array.isArray(meeting.translations) ? meeting.translations : [],
+    sonioxUsage: meeting.sonioxUsage || null
+  }));
+
+  if (meeting.summary || meeting.summaryDetails) {
+    writes.push(atomicWriteJson(artifactPath(SUMMARIES_DIR, meeting.id), {
+      meetingId: meeting.id,
+      title: meeting.title || 'Untitled Meeting',
+      updatedAt: meeting.updatedAt || new Date().toISOString(),
+      summary: meeting.summary || '',
+      details: meeting.summaryDetails || null,
+      actionItems: Array.isArray(meeting.actionItems) ? meeting.actionItems : []
+    }));
+  }
+  return writes;
+}
+
+/**
+ * A stale browser snapshot must never roll a server-owned terminal STT result
+ * back to processing. Explicit future retries go through the transcription
+ * endpoint, which sets processing server-side.
+ */
+function mergeIncomingMeeting(current, incoming) {
+  if (current && ['completed', 'failed'].includes(current.status) && incoming?.status === 'processing') {
+    return {
+      ...incoming,
+      transcript: current.transcript,
+      translations: current.translations,
+      duration: current.duration,
+      status: current.status,
+      processingError: current.processingError,
+      sonioxUsage: current.sonioxUsage,
+      _activeJobId: current._activeJobId || null,
+      updatedAt: current.updatedAt
+    };
+  }
+  return incoming;
 }
 
 async function removeStaleArtifacts(directory, activeNames) {
@@ -1480,31 +1507,35 @@ async function handleApi(request, response, url) {
     await mutateJson(MEETINGS_FILE, [], async meetings => {
       const previousMeetings = meetings.map(meeting => ({ ...meeting }));
       const currentById = new Map(meetings.map(meeting => [meeting.id, meeting]));
-      const merged = incomingMeetings.map(incoming => {
-        const current = currentById.get(incoming?.id);
-        // A stale browser snapshot must never roll a server-owned terminal STT
-        // result back to processing. Explicit future retries should go through
-        // the transcription endpoint, which sets processing server-side.
-        if (current && ['completed', 'failed'].includes(current.status) && incoming?.status === 'processing') {
-          return {
-            ...incoming,
-            transcript: current.transcript,
-            translations: current.translations,
-            duration: current.duration,
-            status: current.status,
-            processingError: current.processingError,
-            sonioxUsage: current.sonioxUsage,
-            _activeJobId: current._activeJobId || null,
-            updatedAt: current.updatedAt
-          };
-        }
-        return incoming;
-      });
+      const merged = incomingMeetings.map(incoming => mergeIncomingMeeting(currentById.get(incoming?.id), incoming));
       meetings.splice(0, meetings.length, ...merged);
       await syncMeetingArtifacts(previousMeetings, meetings);
       const remainingIds = new Set(merged.map(meeting => meeting.id));
       const removedCount = previousMeetings.filter(previous => !remainingIds.has(previous.id)).length;
       if (removedCount > 0) await logEvent('info', 'meetings.deleted', { count: removedCount });
+    });
+    sendJson(response, 200, { success: true });
+    return true;
+  }
+
+  // One meeting at a time. A recording autosaves its transcript every few
+  // seconds; sending the whole meetings DB each time made the browser tab
+  // churn through gigabytes and crash after ~1.5–2 hours of recording.
+  const singleMeetingMatch = url.pathname.match(/^\/api\/meetings\/([^/]+)$/);
+  if (request.method === 'PUT' && singleMeetingMatch) {
+    const id = decodeURIComponent(singleMeetingMatch[1]);
+    const incoming = await readJsonRequest(request);
+    if (!incoming || typeof incoming !== 'object' || Array.isArray(incoming) || incoming.id !== id) {
+      sendError(response, 400, 'Meeting must be an object whose id matches the URL');
+      return true;
+    }
+    await mutateJson(MEETINGS_FILE, [], async meetings => {
+      const index = meetings.findIndex(meeting => meeting?.id === id);
+      const current = index >= 0 ? meetings[index] : null;
+      const merged = mergeIncomingMeeting(current, incoming);
+      if (index >= 0) meetings[index] = merged;
+      else meetings.unshift(merged);
+      if (current?.updatedAt !== merged.updatedAt) await Promise.all(meetingArtifactWrites(merged));
     });
     sendJson(response, 200, { success: true });
     return true;

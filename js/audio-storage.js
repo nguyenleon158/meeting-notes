@@ -33,6 +33,7 @@ const AudioStorage = {
       body: blob
     });
     await this._assertSuccess(response, 'Could not save audio recording');
+    await response.text();
     return meetingId;
   },
 
@@ -86,6 +87,7 @@ const AudioStorage = {
         body
       });
       await this._assertSuccess(response, 'Could not save audio recording');
+      await response.text(); // an unread reply stays in memory (see Storage._queueWrite)
     }).catch(error => {
       session.error = error;
       console.error('Audio chunk append failed:', error);
@@ -129,10 +131,12 @@ const AudioStorage = {
     if (!meetingId) return;
     const response = await fetch(this._url(meetingId), { method: 'DELETE' });
     await this._assertSuccess(response, 'Could not delete audio recording');
+    await response.text();
   },
 
   async clear() {
     const response = await fetch('/api/audio', { method: 'DELETE' });
     await this._assertSuccess(response, 'Could not clear audio recordings');
+    await response.text();
   }
 };

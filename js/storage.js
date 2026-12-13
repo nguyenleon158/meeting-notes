@@ -138,6 +138,10 @@ const Storage = {
           const data = await response.json().catch(() => ({}));
           throw new Error(data.error || `Could not write ${path}`);
         }
+        // Always read the reply: Chrome keeps an unread response — and the
+        // request body it answered — in memory, which crashed the tab after
+        // ~1.5–2 hours of 5-second transcript autosaves.
+        await response.text();
       });
     this._pendingWrite.catch(error => {
       console.error('Local file storage write failed:', error);
@@ -169,6 +173,11 @@ const Storage = {
 
     if (index >= 0) {
       meetings[index] = { ...meetings[index], ...meeting, updatedAt: new Date().toISOString() };
+      // Write only this meeting. Rewriting the whole DB on every transcript
+      // autosave (every 5 s) crashed the browser tab in long recordings.
+      this._meetings = meetings;
+      this._queueWrite(`/api/meetings/${encodeURIComponent(meetings[index].id)}`, meetings[index]);
+      return meetings[index];
     } else {
       meetings.unshift({
         id: Utils.uuid(),

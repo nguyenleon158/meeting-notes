@@ -147,3 +147,42 @@ test('bug report requires a summary and description', async () => {
   });
   assert.strictEqual(response.status, 400);
 });
+
+test('a single meeting can be saved without resending the whole meetings DB', async () => {
+  const put = (path, body) => fetch(`${BASE}${path}`, {
+    method: 'PUT',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(body)
+  });
+  await put('/api/meetings', [
+    { id: 'single-a', title: 'A', status: 'recording', transcript: [], updatedAt: '2026-01-01T00:00:00.000Z' },
+    { id: 'single-b', title: 'B', status: 'completed', transcript: [{ text: 'keep me', time: 0 }], updatedAt: '2026-01-01T00:00:00.000Z' }
+  ]);
+
+  const saved = await put('/api/meetings/single-a', {
+    id: 'single-a', title: 'A', status: 'recording',
+    transcript: [{ text: 'hello', time: 1 }], updatedAt: '2026-01-01T00:00:05.000Z'
+  });
+  assert.strictEqual(saved.status, 200);
+
+  const { meetings } = await (await fetch(`${BASE}/api/data`)).json();
+  const ids = meetings.map(meeting => meeting.id);
+  assert.ok(ids.indexOf('single-a') < ids.indexOf('single-b'), 'order is kept');
+  assert.deepStrictEqual(meetings.find(m => m.id === 'single-a').transcript, [{ text: 'hello', time: 1 }]);
+  assert.deepStrictEqual(meetings.find(m => m.id === 'single-b').transcript, [{ text: 'keep me', time: 0 }]);
+
+  // The transcript mirror file of the saved meeting follows; the other stays.
+  const files = await fs.readdir(path.join(storageDir, 'transcripts'));
+  const mirrors = await Promise.all(files.map(async name => JSON.parse(await fs.readFile(path.join(storageDir, 'transcripts', name), 'utf8'))));
+  assert.deepStrictEqual(mirrors.find(m => m.meetingId === 'single-a').transcript, [{ text: 'hello', time: 1 }]);
+  assert.ok(mirrors.some(m => m.meetingId === 'single-b'));
+
+  // A stale snapshot cannot roll a finished meeting back to processing.
+  await put('/api/meetings/single-b', { id: 'single-b', status: 'processing', transcript: [], updatedAt: '2026-01-02T00:00:00.000Z' });
+  const after = (await (await fetch(`${BASE}/api/data`)).json()).meetings.find(m => m.id === 'single-b');
+  assert.strictEqual(after.status, 'completed');
+  assert.deepStrictEqual(after.transcript, [{ text: 'keep me', time: 0 }]);
+
+  const mismatch = await put('/api/meetings/single-a', { id: 'other' });
+  assert.strictEqual(mismatch.status, 400);
+});
