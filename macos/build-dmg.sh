@@ -92,5 +92,9 @@ dmg_stage="$build_root/dmg"
 /usr/bin/hdiutil create -volname "MeetNote" -srcfolder "$dmg_stage" -ov -format UDZO "$dmg_path" >/dev/null
 /usr/bin/ditto "$dmg_path" "$release_dmg_path"
 
+# The DMG holds the app now. Remove the intermediate app copies (build stage,
+# DMG stage, dist/) so Spotlight and Launchpad list only the installed app.
+/bin/rm -rf "$build_root" "$app_path"
+
 echo "Built: $dmg_path"
 echo "Release copy: $release_dmg_path"
