@@ -36,7 +36,12 @@ const MAX_JSON_BYTES = 20 * 1024 * 1024;
 const MAX_AUDIO_BYTES = 2 * 1024 * 1024 * 1024;
 const MAX_CODEX_OUTPUT_BYTES = 4 * 1024 * 1024;
 const CODEX_TIMEOUT_MS = 3 * 60 * 1000;
-const LLM_API_TIMEOUT_MS = 2 * 60 * 1000;
+// Speech-to-text API calls (per HTTP request).
+const STT_API_TIMEOUT_MS = 2 * 60 * 1000;
+// Whole-call cap for AI providers. A detailed answer over a long meeting from a
+// large model can take several minutes; Anthropic streams, so it also fails
+// fast if the connection goes silent.
+const LLM_API_TIMEOUT_MS = 10 * 60 * 1000;
 const KEYCHAIN_SERVICE = 'meetnote-local';
 const SONIOX_KEYCHAIN_ACCOUNT = 'soniox-api-key';
 const MAX_LOG_BYTES = 2 * 1024 * 1024;
@@ -705,7 +710,7 @@ async function getSonioxApiKey() {
 // Speech-to-text service for the file-upload flow. Providers stay decoupled
 // from routing; the live streaming path stays in the browser transcriber.
 const stt = createSttService({
-  timeoutMs: LLM_API_TIMEOUT_MS,
+  timeoutMs: STT_API_TIMEOUT_MS,
   secretStore: {
     read: readKeychainSecret,
     write: writeKeychainSecret,
@@ -1045,7 +1050,7 @@ function sanitizeChatHistory(value) {
   if (!Array.isArray(value)) return [];
   return value.slice(-100)
     .filter(turn => turn && (turn.role === 'user' || turn.role === 'assistant') && typeof turn.content === 'string')
-    .map(turn => ({ role: turn.role, content: turn.content.slice(0, 20000) }))
+    .map(turn => ({ role: turn.role, content: turn.content.slice(0, 200000) }))
     .filter(turn => turn.content.trim());
 }
 

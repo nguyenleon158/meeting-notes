@@ -40,15 +40,29 @@ async function withoutKeyEnv(run) {
   }
 }
 
-function anthropicReply(text) {
+// A streamed Messages API reply (SSE), split across chunks the way a socket
+// delivers it. Thinking is on by default for the Claude 5 family; only text
+// deltas carry the answer.
+function anthropicReply(text, { stopReason = 'end_turn' } = {}) {
+  const events = [
+    { type: 'message_start', message: { usage: { input_tokens: 321, output_tokens: 1 } } },
+    { type: 'content_block_start', index: 0, content_block: { type: 'thinking', thinking: '' } },
+    { type: 'content_block_delta', index: 0, delta: { type: 'thinking_delta', thinking: 'hmm' } },
+    { type: 'ping' },
+    { type: 'content_block_start', index: 1, content_block: { type: 'text', text: '' } },
+    { type: 'content_block_delta', index: 1, delta: { type: 'text_delta', text: text.slice(0, 5) } },
+    { type: 'content_block_delta', index: 1, delta: { type: 'text_delta', text: text.slice(5) } },
+    { type: 'message_delta', delta: { stop_reason: stopReason }, usage: { output_tokens: 12 } },
+    { type: 'message_stop' }
+  ];
+  const wire = events.map(event => `event: ${event.type}\ndata: ${JSON.stringify(event)}\n\n`).join('');
+  const bytes = Buffer.from(wire);
   return {
     ok: true,
     status: 200,
-    json: async () => ({
-      // Thinking is on by default for the Claude 5 family; only text blocks carry the answer.
-      content: [{ type: 'thinking', thinking: '' }, { type: 'text', text }],
-      usage: { input_tokens: 321, output_tokens: 12 }
-    })
+    body: (async function* () {
+      for (let i = 0; i < bytes.length; i += 37) yield bytes.subarray(i, i + 37);
+    })()
   };
 }
 
@@ -96,6 +110,11 @@ test('normalizeChat reads fenced JSON and rejects an empty answer', () => {
   assert.throws(() => normalizeChat('not json at all', 'x'), error => error.llmCode === LLM_ERROR.INVALID_OUTPUT);
 });
 
+test('a long detailed answer is kept whole', () => {
+  const answer = 'Chi tiết. '.repeat(6000).trim();
+  assert.strictEqual(normalizeChat({ answer }, 'x').answer.length, answer.length);
+});
+
 test('the Anthropic adapter answers from the text block with the Messages API headers', async () => {
   const calls = [];
   const adapter = createAnthropicAdapter({ getKey: async () => 'k-test', timeoutMs: 5000 });
@@ -125,6 +144,32 @@ test('the Anthropic adapter repairs a non-JSON answer once', async () => {
   }, () => adapter.chat({ prompt: 'P', model: 'claude-opus-5-5' }));
   assert.strictEqual(n, 2);
   assert.deepStrictEqual(result.data, { answer: 'Fixed.' });
+});
+
+test('a cut-off Anthropic answer fails clearly instead of being re-asked', async () => {
+  let n = 0;
+  const adapter = createAnthropicAdapter({ getKey: async () => 'k', timeoutMs: 5000 });
+  await withFetch(async () => { n += 1; return anthropicReply('{"answer":"Very long', { stopReason: 'max_tokens' }); }, () =>
+    assert.rejects(adapter.chat({ prompt: 'P', model: 'claude-opus-5-5' }),
+      error => error.llmCode === LLM_ERROR.INVALID_OUTPUT && /cut off/.test(error.message) && error.retryable === false));
+  assert.strictEqual(n, 1);
+});
+
+test('an Anthropic error event mid-stream becomes a typed provider error', async () => {
+  const adapter = createAnthropicAdapter({ getKey: async () => 'k', timeoutMs: 5000 });
+  const wire = `event: error\ndata: ${JSON.stringify({ type: 'error', error: { type: 'overloaded_error', message: 'Overloaded' } })}\n\n`;
+  await withFetch(async () => ({ ok: true, status: 200, body: (async function* () { yield Buffer.from(wire); })() }), () =>
+    assert.rejects(adapter.chat({ prompt: 'P', model: 'claude-opus-5-5' }),
+      error => error.llmCode === LLM_ERROR.PROVIDER_UNAVAILABLE && error.message === 'Overloaded'));
+});
+
+test('a provider timeout is reported once, not retried', async () => {
+  let n = 0;
+  const abortError = Object.assign(new Error('aborted'), { name: 'AbortError' });
+  await withoutKeyEnv(() => withFetch(async () => { n += 1; throw abortError; }, () =>
+    assert.rejects(service().chat({ providerId: 'anthropic', meeting, history: [], question: 'Hi?' }),
+      error => error.llmCode === LLM_ERROR.TIMEOUT)));
+  assert.strictEqual(n, 1);
 });
 
 test('Codex answers chat questions against the chat schema', async () => {

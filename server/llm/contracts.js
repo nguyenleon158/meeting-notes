@@ -153,7 +153,7 @@ function normalizeTitle(raw, provider) {
  */
 function normalizeChat(raw, provider) {
   const source = raw && typeof raw === 'object' && !Array.isArray(raw) ? raw : parseJsonLoose(raw);
-  const answer = cleanString(source?.answer, 20000);
+  const answer = cleanString(source?.answer, 200000);
   if (!answer) {
     throw llmError(LLM_ERROR.INVALID_OUTPUT, 'The provider returned an empty answer.', { provider });
   }
@@ -170,9 +170,10 @@ function normalizeChat(raw, provider) {
  * @param {string} provider provider id for error tagging
  */
 async function withRepair(callModel, normalize, provider) {
-  let lastRaw = '';
+  // Errors from the call itself (including a cut-off answer) are final;
+  // only output that arrived but failed the schema is worth repairing.
+  const lastRaw = await callModel();
   try {
-    lastRaw = await callModel();
     return normalize(lastRaw);
   } catch (error) {
     if (error.llmCode && error.llmCode !== LLM_ERROR.INVALID_OUTPUT) throw error;

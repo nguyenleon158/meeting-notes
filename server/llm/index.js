@@ -77,8 +77,14 @@ function createLlmService(deps) {
   }
 
   // Retry transient failures for API providers only; CLI errors aren't transient.
+  // A timeout is not retried: the call already used the whole time budget, and
+  // asking again would only make the user wait that long once more.
   function callAdapter(adapter, thunk) {
-    return adapter.kind === 'api' ? withRetry(thunk, { retries: 2 }) : thunk();
+    if (adapter.kind !== 'api') return thunk();
+    return withRetry(() => thunk().catch(error => {
+      if (error?.llmCode === LLM_ERROR.TIMEOUT) error.retryable = false;
+      throw error;
+    }), { retries: 2 });
   }
 
   function getAdapter(providerId) {
