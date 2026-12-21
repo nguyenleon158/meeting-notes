@@ -472,7 +472,7 @@ const Storage = {
             .map(turn => ({
               id: string(turn.id, Utils.uuid(), 128),
               role: turn.role,
-              content: string(turn.content, '', 20000),
+              content: string(turn.content, '', 200000),
               provider: string(turn.provider, '', 40),
               model: string(turn.model, '', 100),
               createdAt: string(turn.createdAt, new Date().toISOString(), 64)
